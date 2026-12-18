@@ -505,26 +505,26 @@ function renderEditMode(container, item) {
     colorPicker.appendChild(dot);
   });
 
-  // Shared handlers (used by both buttons and keyboard shortcuts)
   const handleSave = async () => {
-    await updateStashData(item.id, input.value, selectedColor);
-    renderViewMode(container, { ...item, title: input.value, color: selectedColor });
-  };
-
-  const handleCancel = async () => {
-    const items = await getStashItems();
-    const originalItem = items.find(i => i.id === item.id);
-    if (originalItem) {
-      renderViewMode(container, originalItem);
+    if (saveBtn.disabled) return;
+    saveBtn.disabled = true;
+    if (await updateStashData(item.id, input.value, selectedColor, item)) {
+      elements.searchInput.focus();
     } else {
-      loadStashes();
+      saveBtn.disabled = false;
+      input.focus();
     }
   };
 
-  // Keyboard shortcuts: Enter to save, Escape to cancel
-  input.addEventListener('keydown', e => {
-    if (e.key === 'Enter') handleSave();
-    if (e.key === 'Escape') handleCancel();
+  const handleCancel = () => {
+    renderViewMode(container, item);
+    container.querySelector('.edit-btn').focus();
+  };
+
+  wrapper.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter' && event.target === input) handleSave();
+    if (event.key === 'Escape') handleCancel();
   });
 
   // 3. Save Button
@@ -541,7 +541,6 @@ function renderEditMode(container, item) {
   cancelBtn.className = 'icon-btn icon-only cancel-btn';
   cancelBtn.innerHTML = iconMarkup('close');
   cancelBtn.setAttribute('aria-label', 'Cancel editing');
-  // Re-fetch clean data to revert changes
   cancelBtn.onclick = handleCancel;
 
   wrapper.append(input, colorPicker, saveBtn, cancelBtn);
@@ -549,17 +548,22 @@ function renderEditMode(container, item) {
   input.focus();
 }
 
-async function updateStashData(id, newTitle, newColor) {
+async function updateStashData(id, newTitle, newColor, expected) {
   try {
     await updateStashItems(items => {
       const index = items.findIndex(i => i.id === id);
-      if (index === -1) return null;
+      if (index === -1 || (expected && (items[index].title !== expected.title || items[index].color !== expected.color))) {
+        throw new Error('Stash changed during editing');
+      }
       items[index].title = newTitle;
       items[index].color = safeColor(newColor);
       return items;
     });
+    return true;
   } catch (error) {
     console.error("Error updating stash data:", error);
+    showNotification('Could not save your changes. Check the stash and try again.');
+    return false;
   }
 }
 
@@ -885,9 +889,16 @@ async function handleImport(file = elements.importFile.files[0]) {
 }
 
 async function handleDeleteAll() {
+  const expected = state.items;
   if (await showModal(elements.confirmModal) === 'confirm') {
     try {
-      await updateStashItems(() => []);
+      const deleted = await updateStashItems(items =>
+        JSON.stringify(items) === JSON.stringify(expected) ? [] : null
+      );
+      if (!deleted) {
+        showNotification('Stashes changed. Review them before deleting all.');
+        return;
+      }
       state.undoStack = [];
       showNotification('Deleted all stashes.');
     } catch (error) {

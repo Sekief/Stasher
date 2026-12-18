@@ -1327,3 +1327,24 @@ test('legacy numeric IDs import, empty IDs and empty stashes do not', async () =
   await importJson(manager, [{ ...backupStash, id: 0 }, { ...backupStash, id: '' }, { ...backupStash, tabs: [] }]);
   assert.deepEqual(manager.getItems(), [{ ...backupStash, id: '0' }]);
 });
+
+test('failed edits report the error and keep the original stash', async () => {
+  const manager = runManager([savedStash], { failStorageSetAt: 1 });
+  assert.equal(await manager.context.updateStashData('saved', 'Draft', 'red'), false);
+  assert.match(manager.getElement('notification-message').textContent, /Could not save/);
+  assert.deepEqual(manager.getItems(), [savedStash]);
+  assert.equal(await manager.context.updateStashData('saved', 'Draft', 'red'), true);
+  assert.equal(manager.getItems()[0].title, 'Draft');
+});
+
+test('Delete All does not delete a stash added during confirmation', async () => {
+  const manager = runManager([savedStash]);
+  await manager.context.loadStashes();
+  const pending = manager.context.handleDeleteAll();
+  await importJson(manager, [backupStash]);
+  const dialog = manager.getElement('confirm-modal');
+  dialog.returnValue = 'confirm';
+  await dialog.trigger('close');
+  await pending;
+  assert.deepEqual(manager.getItems(), [backupStash, savedStash]);
+});
