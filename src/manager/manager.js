@@ -166,6 +166,7 @@ async function loadStashes(items) {
     const collapse = items.some(item => !state.collapsedIds.has(item.id));
     elements.collapseAllIcon.setAttribute('href', collapse ? '#icon-collapse-all' : '#icon-expand-all');
     elements.collapseAllLabel.textContent = collapse ? 'Collapse all stashes' : 'Expand all stashes';
+    const focusedHeader = document.activeElement?.closest('.card-header')?.id;
     elements.container.innerHTML = '';
 
     if (items.length === 0) {
@@ -186,6 +187,7 @@ async function loadStashes(items) {
     }
 
     elements.container.append(...visibleItems.map(createStashCard));
+    if (focusedHeader) document.getElementById(focusedHeader)?.firstElementChild?.focus();
 
   } catch (error) {
     if (revision !== state.loadRevision) return;
@@ -286,7 +288,6 @@ async function setCollapsed(stashIds, collapsed) {
       const items = Array.isArray(values[CONFIG.STORAGE_KEY]) ? values[CONFIG.STORAGE_KEY] : [];
       await chrome.storage.local.set({ collapsedStashIds: items.filter(item => ids.has(item.id)).map(item => item.id) });
     });
-    await loadStashes();
   } catch (error) {
     console.error('Error saving collapsed stashes:', error);
     showNotification('Could not save collapsed stashes. Please try again.');
@@ -402,7 +403,6 @@ function renderViewMode(container, item) {
   collapseBtn.setAttribute('aria-label', initiallyCollapsed ? 'Expand stash' : 'Collapse stash');
   collapseBtn.onclick = async () => {
     await setCollapsed([item.id], !state.collapsedIds.has(item.id));
-    document.getElementById(`header-${item.id}`)?.firstElementChild?.focus();
   };
 
   // 1. Badge
@@ -478,7 +478,7 @@ function renderEditMode(container, item) {
   input.type = 'text';
   input.className = 'edit-input';
   input.value = typeof item.title === 'string' ? item.title : '';
-  input.placeholder = "Group Name";
+  input.placeholder = 'Stash title';
   input.maxLength = CONFIG.MAX_TITLE_LENGTH;
   input.setAttribute('aria-label', 'Stash title');
 
@@ -726,10 +726,15 @@ async function handleUndo() {
 
 // Every notification uses and should use this native popover; pending deletions keep Undo available.
 function showNotification(message) {
-  clearTimeout(state.notificationTimeout);
   elements.notificationMessage.textContent = message;
   elements.undoBtn.hidden = state.undoStack.length === 0;
   elements.notification.showPopover();
+  scheduleDismissal();
+}
+
+function scheduleDismissal() {
+  clearTimeout(state.notificationTimeout);
+  if (!elements.notification.matches(':popover-open') || elements.notification.matches(':hover, :focus-within')) return;
   state.notificationTimeout = setTimeout(() => {
     if (!elements.undoBtn.disabled) dismissNotification();
   }, state.undoStack.length ? CONFIG.UNDO_TIMEOUT_MS : CONFIG.NOTIFICATION_TIMEOUT_MS);
@@ -737,6 +742,7 @@ function showNotification(message) {
 
 function dismissNotification() {
   clearTimeout(state.notificationTimeout);
+  if (elements.notification.contains(document.activeElement)) elements.searchInput.focus();
   elements.notification.hidePopover();
   elements.undoBtn.hidden = true;
   // Dismissal or expiry forfeits Undo so later notifications cannot revive it.
@@ -913,10 +919,16 @@ function setupEventListeners() {
   elements.undoBtn.onclick = handleUndo;
   elements.dismissNotificationBtn.onclick = dismissNotification;
 
+  for (const type of ['pointerenter', 'pointerleave', 'focusin', 'focusout']) {
+    elements.notification.addEventListener(type, scheduleDismissal);
+  }
+
   // Global Actions
   // Close before an action opens a dialog so focus returns to the More button.
   elements.actionsMenu.addEventListener('click', event => {
-    if (event.target.closest('a, button')) elements.actionsMenu.hidePopover();
+    if (!event.target.closest('a, button')) return;
+    elements.actionsMenu.hidePopover();
+    elements.moreBtn.focus();
   }, { capture: true });
   elements.deleteAllBtn.onclick = handleDeleteAll;
   elements.exportBtn.onclick = handleExport;
@@ -932,10 +944,19 @@ function setupEventListeners() {
     state.items.map(item => item.id), state.items.some(item => !state.collapsedIds.has(item.id))
   );
   document.addEventListener('keydown', event => {
-    if (event.key === 'f' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      elements.searchInput.focus();
+    if (document.querySelector('dialog[open]')) return;
+    if (event.key === 'Escape' && elements.notification.matches(':popover-open')
+      && !elements.actionsMenu.matches(':popover-open') && !event.target.closest('.edit-container')) {
+      dismissNotification();
+      return;
     }
+    if (event.key.toLowerCase() !== 'f' || !(event.metaKey || event.ctrlKey)
+      || event.altKey || event.shiftKey) return;
+    const target = event.target;
+    if (target !== elements.searchInput && (target.isContentEditable || target.matches('input, textarea, select'))) return;
+    event.preventDefault();
+    elements.searchInput.focus();
+    elements.searchInput.select();
   });
 }
 

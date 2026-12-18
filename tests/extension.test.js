@@ -230,6 +230,9 @@ function createElement() {
     focus() { this.focused = true; },
     showModal() { this.open = true; },
     popoverOpen: false,
+    contains: () => false,
+    matches(selector) { return selector === ':popover-open' ? this.popoverOpen : false; },
+    select() { this.selected = true; },
     showPopover() { this.popoverOpen = true; },
     hidePopover() { this.popoverOpen = false; },
     closest: () => null,
@@ -1347,4 +1350,17 @@ test('Delete All does not delete a stash added during confirmation', async () =>
   await dialog.trigger('close');
   await pending;
   assert.deepEqual(manager.getItems(), [backupStash, savedStash]);
+});
+
+test('Find selects search outside editors and Escape dismisses Undo', async () => {
+  const manager = runManager([savedStash]);
+  const input = manager.getElement('searchInput');
+  const event = { key: 'f', ctrlKey: true, preventDefault() {}, target: { matches: () => true } };
+  manager.triggerDocumentEvent('keydown', event);
+  assert.ok(!input.focused);
+  manager.triggerDocumentEvent('keydown', { ...event, target: input });
+  assert.equal(input.selected, true);
+  await manager.context.deleteStash('saved');
+  manager.triggerDocumentEvent('keydown', { key: 'Escape', target: input });
+  assert.equal(manager.getElement('notification').popoverOpen, false);
 });
