@@ -58,7 +58,8 @@ const state = {
 // Storage Helpers
 const getStashItems = async () => {
   const result = await chrome.storage.local.get({ [CONFIG.STORAGE_KEY]: [] });
-  return Array.isArray(result[CONFIG.STORAGE_KEY]) ? result[CONFIG.STORAGE_KEY] : [];
+  if (!Array.isArray(result[CONFIG.STORAGE_KEY])) throw new Error('Invalid stash storage');
+  return result[CONFIG.STORAGE_KEY];
 };
 
 const getPreferences = async () => {
@@ -92,7 +93,7 @@ function safeColor(color) {
 function getSplitPairs(tabs) {
   const splitViews = new Map();
   tabs.forEach((tab, index) => {
-    if (!isAllowedTabUrl(tab.url) || !Number.isSafeInteger(tab.splitViewId) || tab.splitViewId < 0) return;
+    if (!isAllowedTabUrl(tab?.url) || !Number.isSafeInteger(tab.splitViewId) || tab.splitViewId < 0) return;
     if (!splitViews.has(tab.splitViewId)) splitViews.set(tab.splitViewId, []);
     splitViews.get(tab.splitViewId).push(index);
   });
@@ -159,32 +160,26 @@ async function loadStashes(items) {
       if (revision !== state.loadRevision) return;
       items = Array.isArray(values[CONFIG.STORAGE_KEY]) ? values[CONFIG.STORAGE_KEY] : [];
       state.collapsedIds = new Set(Array.isArray(values.collapsedStashIds) ? values.collapsedStashIds : []);
+      state.items = items;
+      elements.collapseAllBtn.disabled = items.length === 0;
+      const collapse = items.some(item => !state.collapsedIds.has(item.id));
+      elements.collapseAllIcon.setAttribute('href', collapse ? '#icon-collapse-all' : '#icon-expand-all');
+      elements.collapseAllLabel.textContent = collapse ? 'Collapse all stashes' : 'Expand all stashes';
     }
-    state.items = items;
-    elements.collapseAllBtn.disabled = items.length === 0;
-    const collapse = items.some(item => !state.collapsedIds.has(item.id));
-    elements.collapseAllIcon.setAttribute('href', collapse ? '#icon-collapse-all' : '#icon-expand-all');
-    elements.collapseAllLabel.textContent = collapse ? 'Collapse all stashes' : 'Expand all stashes';
+    const focusedHeader = document.activeElement?.closest('.card-header')?.id;
     elements.container.innerHTML = '';
-
-    if (items.length === 0) {
-      const p = document.createElement('p');
-      p.className = 'empty-state';
-      p.textContent = 'No tabs stashed yet.';
-      elements.container.appendChild(p);
-      return;
-    }
 
     const visibleItems = rankStashesByQuery(items, elements.searchInput.value);
     if (visibleItems.length === 0) {
       const p = document.createElement('p');
       p.className = 'empty-state';
-      p.textContent = 'No stashes match your search.';
+      p.textContent = items.length ? 'No stashes match your search.' : 'No tabs stashed yet.';
       elements.container.appendChild(p);
       return;
     }
 
     elements.container.append(...visibleItems.map(createStashCard));
+    if (focusedHeader) document.getElementById(focusedHeader)?.firstElementChild?.focus();
 
   } catch (error) {
     if (revision !== state.loadRevision) return;
@@ -222,6 +217,7 @@ function highlightText(element, value) {
   if (!query) return;
   const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const parts = text.split(new RegExp(`(${escaped})`, 'gi'));
+  if (parts.length === 1) return;
   element.replaceChildren(...parts.map((part, index) => index % 2
     ? Object.assign(document.createElement('mark'), { textContent: part })
     : document.createTextNode(part)));
@@ -249,7 +245,7 @@ function createStashCard(item) {
     const tabs = Array.isArray(item.tabs) ? item.tabs : [];
     const splitStarts = new Set(getSplitPairs(tabs).map(pair => pair[0]));
     for (let idx = 0; idx < tabs.length; idx++) {
-      if (!isAllowedTabUrl(tabs[idx].url)) continue;
+      if (!isAllowedTabUrl(tabs[idx]?.url)) continue;
       const row = createTabListItem(tabs[idx], item.id, idx);
       if (splitStarts.has(idx)) {
         const split = document.createElement('li');
@@ -285,7 +281,6 @@ async function setCollapsed(stashIds, collapsed) {
       const items = Array.isArray(values[CONFIG.STORAGE_KEY]) ? values[CONFIG.STORAGE_KEY] : [];
       await chrome.storage.local.set({ collapsedStashIds: items.filter(item => ids.has(item.id)).map(item => item.id) });
     });
-    await loadStashes();
   } catch (error) {
     console.error('Error saving collapsed stashes:', error);
     showNotification('Could not save collapsed stashes. Please try again.');
@@ -307,6 +302,7 @@ function createTabListItem(tab, stashId, tabIndex) {
   const favicon = document.createElement('img');
   favicon.className = 'link-favicon';
   favicon.alt = '';
+  favicon.loading = 'lazy';
   favicon.src = chrome.runtime.getURL(`_favicon/?pageUrl=${encodeURIComponent(url)}&size=32`);
   favicon.onerror = () => {
     icon.replaceChildren();
@@ -327,7 +323,7 @@ function createTabListItem(tab, stashId, tabIndex) {
   removeBtn.className = 'icon-btn remove-tab-btn';
   removeBtn.innerHTML = iconMarkup('close');
   removeBtn.setAttribute('aria-label', `Remove ${tab.title || url} from stash`);
-  removeBtn.onclick = () => removeTabFromStash(stashId, tabIndex);
+  removeBtn.onclick = () => removeTabFromStash(stashId, tabIndex, tab);
 
   li.append(icon, a, removeBtn);
 
@@ -339,7 +335,7 @@ function createTabListItem(tab, stashId, tabIndex) {
  * Index-based (not URL-based) so duplicate URLs in the same stash can be
  * removed individually. If the stash has no tabs left, the entry is deleted.
  */
-async function removeTabFromStash(stashId, tabIndex) {
+async function removeTabFromStash(stashId, tabIndex, expected) {
   try {
     let undoEntry;
     await updateStashItems(items => {
@@ -348,6 +344,9 @@ async function removeTabFromStash(stashId, tabIndex) {
       if (tabIndex < 0 || tabIndex >= items[index].tabs.length) return null;
 
       const removedTab = items[index].tabs[tabIndex];
+      if (expected && JSON.stringify(removedTab) !== JSON.stringify(expected)) {
+        throw new Error('Tab changed before deletion');
+      }
       undoEntry = {
         kind: 'tab',
         stashSnapshot: structuredClone(items[index]),
@@ -377,8 +376,9 @@ async function removeTabFromStash(stashId, tabIndex) {
  * Formats an ISO timestamp for display.
  */
 function formatTimestamp(timestamp) {
+  if (typeof timestamp !== 'string' && typeof timestamp !== 'number') return '';
   const date = new Date(timestamp);
-  return isNaN(date.getTime()) ? timestamp : date.toLocaleString();
+  return isNaN(date.getTime()) ? '' : date.toLocaleString();
 }
 
 /**
@@ -398,7 +398,6 @@ function renderViewMode(container, item) {
   collapseBtn.setAttribute('aria-label', initiallyCollapsed ? 'Expand stash' : 'Collapse stash');
   collapseBtn.onclick = async () => {
     await setCollapsed([item.id], !state.collapsedIds.has(item.id));
-    document.getElementById(`header-${item.id}`)?.firstElementChild?.focus();
   };
 
   // 1. Badge
@@ -429,7 +428,8 @@ function renderViewMode(container, item) {
   // 3. Metadata
   const meta = document.createElement('span');
   meta.className = 'meta-info';
-  meta.textContent = `${tabs.length} ${tabs.length === 1 ? 'tab' : 'tabs'} \u2022 ${formatTimestamp(item.timestamp)}`;
+  const count = `${tabs.length} ${tabs.length === 1 ? 'tab' : 'tabs'}`;
+  meta.textContent = [count, formatTimestamp(item.timestamp)].filter(Boolean).join(' • ');
 
   // 4. Action Buttons
   const actions = document.createElement('div');
@@ -474,7 +474,7 @@ function renderEditMode(container, item) {
   input.type = 'text';
   input.className = 'edit-input';
   input.value = typeof item.title === 'string' ? item.title : '';
-  input.placeholder = "Group Name";
+  input.placeholder = 'Stash title';
   input.maxLength = CONFIG.MAX_TITLE_LENGTH;
   input.setAttribute('aria-label', 'Stash title');
 
@@ -501,26 +501,26 @@ function renderEditMode(container, item) {
     colorPicker.appendChild(dot);
   });
 
-  // Shared handlers (used by both buttons and keyboard shortcuts)
   const handleSave = async () => {
-    await updateStashData(item.id, input.value, selectedColor);
-    renderViewMode(container, { ...item, title: input.value, color: selectedColor });
-  };
-
-  const handleCancel = async () => {
-    const items = await getStashItems();
-    const originalItem = items.find(i => i.id === item.id);
-    if (originalItem) {
-      renderViewMode(container, originalItem);
+    if (saveBtn.disabled) return;
+    saveBtn.disabled = true;
+    if (await updateStashData(item.id, input.value, selectedColor, item)) {
+      elements.searchInput.focus();
     } else {
-      loadStashes();
+      saveBtn.disabled = false;
+      input.focus();
     }
   };
 
-  // Keyboard shortcuts: Enter to save, Escape to cancel
-  input.addEventListener('keydown', e => {
-    if (e.key === 'Enter') handleSave();
-    if (e.key === 'Escape') handleCancel();
+  const handleCancel = () => {
+    renderViewMode(container, item);
+    container.querySelector('.edit-btn').focus();
+  };
+
+  wrapper.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter' && event.target === input) handleSave();
+    if (event.key === 'Escape') handleCancel();
   });
 
   // 3. Save Button
@@ -537,7 +537,6 @@ function renderEditMode(container, item) {
   cancelBtn.className = 'icon-btn icon-only cancel-btn';
   cancelBtn.innerHTML = iconMarkup('close');
   cancelBtn.setAttribute('aria-label', 'Cancel editing');
-  // Re-fetch clean data to revert changes
   cancelBtn.onclick = handleCancel;
 
   wrapper.append(input, colorPicker, saveBtn, cancelBtn);
@@ -545,17 +544,22 @@ function renderEditMode(container, item) {
   input.focus();
 }
 
-async function updateStashData(id, newTitle, newColor) {
+async function updateStashData(id, newTitle, newColor, expected) {
   try {
     await updateStashItems(items => {
       const index = items.findIndex(i => i.id === id);
-      if (index === -1) return null;
+      if (index === -1 || (expected && (items[index].title !== expected.title || items[index].color !== expected.color))) {
+        throw new Error('Stash changed during editing');
+      }
       items[index].title = newTitle;
       items[index].color = safeColor(newColor);
       return items;
     });
+    return true;
   } catch (error) {
     console.error("Error updating stash data:", error);
+    showNotification('Could not save your changes. Check the stash and try again.');
+    return false;
   }
 }
 
@@ -571,8 +575,11 @@ async function restoreStash(item, preferences) {
     preferences ??= await getPreferences();
     item = (await getStashItems()).find(stash => stash.id === item.id);
     if (!item) return;
-    const tabs = Array.isArray(item.tabs) ? item.tabs.filter(t => isAllowedTabUrl(t.url)) : [];
-    if (tabs.length === 0) return;
+    const tabs = Array.isArray(item.tabs) ? item.tabs.filter(t => isAllowedTabUrl(t?.url)) : [];
+    if (!tabs.length) {
+      showNotification('No supported tabs to restore. The saved stash was kept.');
+      return;
+    }
     const canRestoreGroup = item.type === 'group' &&
       await chrome.permissions.contains({ permissions: ['tabGroups'] });
 
@@ -613,6 +620,11 @@ async function restoreStash(item, preferences) {
     }
     for (const pair of splitPairs) await chrome.tabs.createSplit(pair);
 
+    if (tabs.length !== item.tabs.length) {
+      showNotification('Some URLs could not be restored. The saved stash was kept.');
+      return;
+    }
+
     // 4. Cleanup Storage. Await this so a successful restore cannot silently
     // leave a second, apparently unrestored copy behind.
     if (!preferences.keepAfterRestore) {
@@ -641,7 +653,8 @@ async function deleteStash(id, { undo = true, expected } = {}) {
       if (undo) undoEntry = { kind: 'stash', item: items[itemIndex] };
 
       deleted = true;
-      return items.filter(i => i.id !== id);
+      items.splice(itemIndex, 1);
+      return items;
     });
 
     if (undoEntry) {
@@ -709,10 +722,15 @@ async function handleUndo() {
 
 // Every notification uses and should use this native popover; pending deletions keep Undo available.
 function showNotification(message) {
-  clearTimeout(state.notificationTimeout);
   elements.notificationMessage.textContent = message;
   elements.undoBtn.hidden = state.undoStack.length === 0;
   elements.notification.showPopover();
+  scheduleDismissal();
+}
+
+function scheduleDismissal() {
+  clearTimeout(state.notificationTimeout);
+  if (!elements.notification.matches(':popover-open') || elements.notification.matches(':hover, :focus-within')) return;
   state.notificationTimeout = setTimeout(() => {
     if (!elements.undoBtn.disabled) dismissNotification();
   }, state.undoStack.length ? CONFIG.UNDO_TIMEOUT_MS : CONFIG.NOTIFICATION_TIMEOUT_MS);
@@ -720,6 +738,7 @@ function showNotification(message) {
 
 function dismissNotification() {
   clearTimeout(state.notificationTimeout);
+  if (elements.notification.contains(document.activeElement)) elements.searchInput.focus();
   elements.notification.hidePopover();
   elements.undoBtn.hidden = true;
   // Dismissal or expiry forfeits Undo so later notifications cannot revive it.
@@ -763,7 +782,7 @@ function isValidStashItem(item) {
   // Accept numeric IDs from legacy exports; handleImport coerces them to
   // strings so internal logic can keep treating ids uniformly.
   if (typeof item.id !== 'string' && typeof item.id !== 'number') return false;
-  if (!Array.isArray(item.tabs) || item.tabs.length > CONFIG.MAX_TABS_PER_STASH) return false;
+  if (!String(item.id).trim() || !Array.isArray(item.tabs) || !item.tabs.length || item.tabs.length > CONFIG.MAX_TABS_PER_STASH) return false;
   return item.tabs.every(tab =>
     tab && typeof tab === 'object' &&
     typeof tab.url === 'string' &&
@@ -872,9 +891,16 @@ async function handleImport(file = elements.importFile.files[0]) {
 }
 
 async function handleDeleteAll() {
+  const expected = state.items;
   if (await showModal(elements.confirmModal) === 'confirm') {
     try {
-      await updateStashItems(() => []);
+      const deleted = await updateStashItems(items =>
+        JSON.stringify(items) === JSON.stringify(expected) ? [] : null
+      );
+      if (!deleted) {
+        showNotification('Stashes changed. Review them before deleting all.');
+        return;
+      }
       state.undoStack = [];
       showNotification('Deleted all stashes.');
     } catch (error) {
@@ -889,10 +915,16 @@ function setupEventListeners() {
   elements.undoBtn.onclick = handleUndo;
   elements.dismissNotificationBtn.onclick = dismissNotification;
 
+  for (const type of ['pointerenter', 'pointerleave', 'focusin', 'focusout']) {
+    elements.notification.addEventListener(type, scheduleDismissal);
+  }
+
   // Global Actions
   // Close before an action opens a dialog so focus returns to the More button.
   elements.actionsMenu.addEventListener('click', event => {
-    if (event.target.closest('a, button')) elements.actionsMenu.hidePopover();
+    if (!event.target.closest('a, button')) return;
+    elements.actionsMenu.hidePopover();
+    elements.moreBtn.focus();
   }, { capture: true });
   elements.deleteAllBtn.onclick = handleDeleteAll;
   elements.exportBtn.onclick = handleExport;
@@ -908,10 +940,19 @@ function setupEventListeners() {
     state.items.map(item => item.id), state.items.some(item => !state.collapsedIds.has(item.id))
   );
   document.addEventListener('keydown', event => {
-    if (event.key === 'f' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      elements.searchInput.focus();
+    if (document.querySelector('dialog[open]')) return;
+    if (event.key === 'Escape' && elements.notification.matches(':popover-open')
+      && !elements.actionsMenu.matches(':popover-open') && !event.target.closest('.edit-container')) {
+      dismissNotification();
+      return;
     }
+    if (event.key.toLowerCase() !== 'f' || !(event.metaKey || event.ctrlKey)
+      || event.altKey || event.shiftKey) return;
+    const target = event.target;
+    if (target !== elements.searchInput && (target.isContentEditable || target.matches('input, textarea, select'))) return;
+    event.preventDefault();
+    elements.searchInput.focus();
+    elements.searchInput.select();
   });
 }
 
