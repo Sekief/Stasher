@@ -160,28 +160,20 @@ async function loadStashes(items) {
       if (revision !== state.loadRevision) return;
       items = Array.isArray(values[CONFIG.STORAGE_KEY]) ? values[CONFIG.STORAGE_KEY] : [];
       state.collapsedIds = new Set(Array.isArray(values.collapsedStashIds) ? values.collapsedStashIds : []);
+      state.items = items;
+      elements.collapseAllBtn.disabled = items.length === 0;
+      const collapse = items.some(item => !state.collapsedIds.has(item.id));
+      elements.collapseAllIcon.setAttribute('href', collapse ? '#icon-collapse-all' : '#icon-expand-all');
+      elements.collapseAllLabel.textContent = collapse ? 'Collapse all stashes' : 'Expand all stashes';
     }
-    state.items = items;
-    elements.collapseAllBtn.disabled = items.length === 0;
-    const collapse = items.some(item => !state.collapsedIds.has(item.id));
-    elements.collapseAllIcon.setAttribute('href', collapse ? '#icon-collapse-all' : '#icon-expand-all');
-    elements.collapseAllLabel.textContent = collapse ? 'Collapse all stashes' : 'Expand all stashes';
     const focusedHeader = document.activeElement?.closest('.card-header')?.id;
     elements.container.innerHTML = '';
-
-    if (items.length === 0) {
-      const p = document.createElement('p');
-      p.className = 'empty-state';
-      p.textContent = 'No tabs stashed yet.';
-      elements.container.appendChild(p);
-      return;
-    }
 
     const visibleItems = rankStashesByQuery(items, elements.searchInput.value);
     if (visibleItems.length === 0) {
       const p = document.createElement('p');
       p.className = 'empty-state';
-      p.textContent = 'No stashes match your search.';
+      p.textContent = items.length ? 'No stashes match your search.' : 'No tabs stashed yet.';
       elements.container.appendChild(p);
       return;
     }
@@ -225,6 +217,7 @@ function highlightText(element, value) {
   if (!query) return;
   const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const parts = text.split(new RegExp(`(${escaped})`, 'gi'));
+  if (parts.length === 1) return;
   element.replaceChildren(...parts.map((part, index) => index % 2
     ? Object.assign(document.createElement('mark'), { textContent: part })
     : document.createTextNode(part)));
@@ -309,6 +302,7 @@ function createTabListItem(tab, stashId, tabIndex) {
   const favicon = document.createElement('img');
   favicon.className = 'link-favicon';
   favicon.alt = '';
+  favicon.loading = 'lazy';
   favicon.src = chrome.runtime.getURL(`_favicon/?pageUrl=${encodeURIComponent(url)}&size=32`);
   favicon.onerror = () => {
     icon.replaceChildren();
