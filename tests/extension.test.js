@@ -153,7 +153,7 @@ function runBackground(options = {}) {
         if (query.groupId === -1) return clone(options.looseTabs ?? []);
         if (query.groupId !== undefined) return clone((options.groupedTabs ?? [])
           .filter(tab => tab.groupId === undefined || tab.groupId === query.groupId));
-        const windowTabs = [...(options.windowTabs ?? []), ...createdTabs].filter(tab => !removedTabs.includes(tab.id));
+        const windowTabs = [...(options.windowTabs ?? options.groupedTabs ?? options.looseTabs ?? options.highlightedTabs ?? []), ...createdTabs].filter(tab => !removedTabs.includes(tab.id));
         if (query.windowId !== undefined) return clone(windowTabs.filter(tab => tab.windowId === undefined || tab.windowId === query.windowId));
         if (query.windowType) return clone(windowTabs.filter(tab =>
           windows.some(window => window.id === tab.windowId && window.type === query.windowType)));
@@ -878,7 +878,7 @@ test('restore pairs each saved split separately and ignores missing or invalid p
     const manager = runManager([stash]);
     await manager.context.restoreGroup(stash);
     assert.deepEqual(manager.splitTabs, expectedPairs);
-    assert.deepEqual(manager.getItems(), []);
+    assert.deepEqual(manager.getItems(), tabs.some(tab => tab.title === 'Unsafe') ? [stash] : []);
     assert.deepEqual(manager.errors, []);
   }
 });
@@ -933,11 +933,11 @@ test('failed stash reads and writes keep every selected tab open and preserve sa
 test('concurrent stashing contexts serialize updates and never close tabs before saving', async () => {
   for (const skipDuplicates of [false, true]) {
     const storage = createStorage({ stashedItems: [], skipDuplicates });
-    const first = runBackground({ storage });
-    const second = runBackground({ storage });
+    const tab = { id: 11, ...savedStash.tabs[0], windowId: 4, groupId: -1 };
+    const first = runBackground({ storage, windowTabs: [tab] });
+    const second = runBackground({ storage, windowTabs: [{ ...tab, id: 12 }] });
     second.context.crypto.randomUUID = () => 'second-id';
     const gate = pauseNextCall(storage.local, 'set');
-    const tab = { id: 11, ...savedStash.tabs[0], windowId: 4, groupId: -1 };
     const pending = first.listeners.contextMenuClicked({ menuItemId: 'stash-tab' }, tab);
     await gate.started;
     const concurrent = second.listeners.contextMenuClicked({ menuItemId: 'stash-tab' }, { ...tab, id: 12 });
@@ -956,9 +956,9 @@ test('concurrent stashing contexts serialize updates and never close tabs before
 
 test('a failed stash write releases the lock for a concurrent successful save', async () => {
   const storage = createStorage({ stashedItems: [], skipDuplicates: true }, { failStorageSetAt: 1 });
-  const first = runBackground({ storage });
-  const second = runBackground({ storage });
   const tab = { id: 11, ...savedStash.tabs[0], windowId: 4, groupId: -1 };
+  const first = runBackground({ storage, windowTabs: [tab] });
+  const second = runBackground({ storage, windowTabs: [{ ...tab, id: 12 }] });
   await Promise.all([
     first.listeners.contextMenuClicked({ menuItemId: 'stash-tab' }, tab),
     second.listeners.contextMenuClicked({ menuItemId: 'stash-tab' }, { ...tab, id: 12 })
@@ -1025,7 +1025,9 @@ test('restore reads current saved tabs, filters unsafe URLs, and ignores missing
   const manager = runManager([current]);
   await restore(manager);
   assert.deepEqual(manager.createdTabs.map(tab => tab.url), ['https://current.example']);
-  assert.deepEqual(manager.getItems(), []);
+  assert.deepEqual(manager.getItems(), [current]);
+  assert.match(manager.getElement('notification-message').textContent, /kept/);
+  await manager.context.deleteStash(current.id);
   await restore(manager);
   assert.equal(manager.createdTabs.length, 1);
 });
@@ -1301,4 +1303,27 @@ test('manifest defines native stash and side-panel shortcuts and no options page
   assert.equal(manifest.permissions.includes('sidePanel'), true);
   assert.equal(manifest.side_panel.default_path, 'src/manager/manager.html');
   assert.equal(manifest.commands._execute_action.suggested_key, 'Alt+S');
+});
+
+test('do not close tabs that changed while storage was pending', async () => {
+  const tab = { id: 11, ...savedStash.tabs[0], windowId: 4, groupId: -1 };
+  for (const change of [{ url: 'https://other.example/' }, { pendingUrl: 'https://next.example/' }, { pinned: true }]) {
+    const background = runBackground({ looseTabs: [tab], windowTabs: [{ ...tab, ...change }] });
+    await background.listeners.actionClicked(tab);
+    assert.deepEqual(background.removedTabs, []);
+    assert.deepEqual(background.getItems()[0].tabs, [savedStash.tabs[0]]);
+  }
+});
+
+test('stale tab positions cannot remove a different saved URL', async () => {
+  const manager = runManager([savedStash]);
+  await manager.context.removeTabFromStash('saved', 0, savedStash.tabs[1]);
+  assert.deepEqual(manager.getItems(), [savedStash]);
+  assert.equal(manager.storage.writes.length, 0);
+});
+
+test('legacy numeric IDs import, empty IDs and empty stashes do not', async () => {
+  const manager = runManager([]);
+  await importJson(manager, [{ ...backupStash, id: 0 }, { ...backupStash, id: '' }, { ...backupStash, tabs: [] }]);
+  assert.deepEqual(manager.getItems(), [{ ...backupStash, id: '0' }]);
 });

@@ -58,7 +58,8 @@ const state = {
 // Storage Helpers
 const getStashItems = async () => {
   const result = await chrome.storage.local.get({ [CONFIG.STORAGE_KEY]: [] });
-  return Array.isArray(result[CONFIG.STORAGE_KEY]) ? result[CONFIG.STORAGE_KEY] : [];
+  if (!Array.isArray(result[CONFIG.STORAGE_KEY])) throw new Error('Invalid stash storage');
+  return result[CONFIG.STORAGE_KEY];
 };
 
 const getPreferences = async () => {
@@ -92,7 +93,7 @@ function safeColor(color) {
 function getSplitPairs(tabs) {
   const splitViews = new Map();
   tabs.forEach((tab, index) => {
-    if (!isAllowedTabUrl(tab.url) || !Number.isSafeInteger(tab.splitViewId) || tab.splitViewId < 0) return;
+    if (!isAllowedTabUrl(tab?.url) || !Number.isSafeInteger(tab.splitViewId) || tab.splitViewId < 0) return;
     if (!splitViews.has(tab.splitViewId)) splitViews.set(tab.splitViewId, []);
     splitViews.get(tab.splitViewId).push(index);
   });
@@ -249,7 +250,7 @@ function createStashCard(item) {
     const tabs = Array.isArray(item.tabs) ? item.tabs : [];
     const splitStarts = new Set(getSplitPairs(tabs).map(pair => pair[0]));
     for (let idx = 0; idx < tabs.length; idx++) {
-      if (!isAllowedTabUrl(tabs[idx].url)) continue;
+      if (!isAllowedTabUrl(tabs[idx]?.url)) continue;
       const row = createTabListItem(tabs[idx], item.id, idx);
       if (splitStarts.has(idx)) {
         const split = document.createElement('li');
@@ -327,7 +328,7 @@ function createTabListItem(tab, stashId, tabIndex) {
   removeBtn.className = 'icon-btn remove-tab-btn';
   removeBtn.innerHTML = iconMarkup('close');
   removeBtn.setAttribute('aria-label', `Remove ${tab.title || url} from stash`);
-  removeBtn.onclick = () => removeTabFromStash(stashId, tabIndex);
+  removeBtn.onclick = () => removeTabFromStash(stashId, tabIndex, tab);
 
   li.append(icon, a, removeBtn);
 
@@ -339,7 +340,7 @@ function createTabListItem(tab, stashId, tabIndex) {
  * Index-based (not URL-based) so duplicate URLs in the same stash can be
  * removed individually. If the stash has no tabs left, the entry is deleted.
  */
-async function removeTabFromStash(stashId, tabIndex) {
+async function removeTabFromStash(stashId, tabIndex, expected) {
   try {
     let undoEntry;
     await updateStashItems(items => {
@@ -348,6 +349,9 @@ async function removeTabFromStash(stashId, tabIndex) {
       if (tabIndex < 0 || tabIndex >= items[index].tabs.length) return null;
 
       const removedTab = items[index].tabs[tabIndex];
+      if (expected && JSON.stringify(removedTab) !== JSON.stringify(expected)) {
+        throw new Error('Tab changed before deletion');
+      }
       undoEntry = {
         kind: 'tab',
         stashSnapshot: structuredClone(items[index]),
@@ -571,8 +575,11 @@ async function restoreStash(item, preferences) {
     preferences ??= await getPreferences();
     item = (await getStashItems()).find(stash => stash.id === item.id);
     if (!item) return;
-    const tabs = Array.isArray(item.tabs) ? item.tabs.filter(t => isAllowedTabUrl(t.url)) : [];
-    if (tabs.length === 0) return;
+    const tabs = Array.isArray(item.tabs) ? item.tabs.filter(t => isAllowedTabUrl(t?.url)) : [];
+    if (!tabs.length) {
+      showNotification('No supported tabs to restore. The saved stash was kept.');
+      return;
+    }
     const canRestoreGroup = item.type === 'group' &&
       await chrome.permissions.contains({ permissions: ['tabGroups'] });
 
@@ -613,6 +620,11 @@ async function restoreStash(item, preferences) {
     }
     for (const pair of splitPairs) await chrome.tabs.createSplit(pair);
 
+    if (tabs.length !== item.tabs.length) {
+      showNotification('Some URLs could not be restored. The saved stash was kept.');
+      return;
+    }
+
     // 4. Cleanup Storage. Await this so a successful restore cannot silently
     // leave a second, apparently unrestored copy behind.
     if (!preferences.keepAfterRestore) {
@@ -641,7 +653,8 @@ async function deleteStash(id, { undo = true, expected } = {}) {
       if (undo) undoEntry = { kind: 'stash', item: items[itemIndex] };
 
       deleted = true;
-      return items.filter(i => i.id !== id);
+      items.splice(itemIndex, 1);
+      return items;
     });
 
     if (undoEntry) {
@@ -763,7 +776,7 @@ function isValidStashItem(item) {
   // Accept numeric IDs from legacy exports; handleImport coerces them to
   // strings so internal logic can keep treating ids uniformly.
   if (typeof item.id !== 'string' && typeof item.id !== 'number') return false;
-  if (!Array.isArray(item.tabs) || item.tabs.length > CONFIG.MAX_TABS_PER_STASH) return false;
+  if (!String(item.id).trim() || !Array.isArray(item.tabs) || !item.tabs.length || item.tabs.length > CONFIG.MAX_TABS_PER_STASH) return false;
   return item.tabs.every(tab =>
     tab && typeof tab === 'object' &&
     typeof tab.url === 'string' &&

@@ -90,7 +90,7 @@ flowchart TD
   Retain -->|No| Remove["Remove saved stash after success"]
 ```
 
-Restoring uses existing group permission and never requests it. Renaming or recoloring a loose stash does not turn it into a group. If there are no eligible URLs, the stash stays saved. If restoration or stash removal fails, the stash is kept, though some tabs may already have opened. Restored tabs open unpinned and in the background and load normally; successful whole-stash restoration removes the stash without adding an Undo action unless **Keep tabs after restoration** is enabled.
+Restoring uses existing group permission and never requests it. Renaming or recoloring a loose stash does not turn it into a group. If any URL cannot be restored, the stash stays saved. If restoration or stash removal fails, the stash is kept, though some tabs may already have opened. Restored tabs open unpinned and in the background and load normally; successful whole-stash restoration removes the stash without adding an Undo action unless **Keep tabs after restoration** is enabled.
 
 Whole-stash restoration recreates saved split pairs inside their restored group, including when restoring in a new window. This requires the browser's [split creation API](https://developer.chrome.com/docs/extensions/reference/api/tabs#method-createSplit) (Chrome 155+). If it is unavailable, the tabs still open and Stasher keeps the saved stash with a message explaining why. If one partner was removed or skipped as a duplicate, the remaining tab opens normally. Stashes saved before split support keep their existing behavior; their original split layout cannot be recovered.
 

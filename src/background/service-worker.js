@@ -88,7 +88,8 @@ chrome.runtime.onStartup.addListener(async () => {
 // The shared lock serializes stashes that arrive from separate browser events.
 const saveToStorage = (dataItem) => navigator.locks.request('stasher-storage', async () => {
   const result = await chrome.storage.local.get({ [CONFIG.STORAGE_KEY]: [], skipDuplicates: false });
-  const items = Array.isArray(result[CONFIG.STORAGE_KEY]) ? result[CONFIG.STORAGE_KEY] : [];
+  const items = result[CONFIG.STORAGE_KEY];
+  if (!Array.isArray(items)) throw new Error('Invalid stash storage');
   let tabs = dataItem.tabs;
   if (result.skipDuplicates === true) {
     const urls = new Set(items.flatMap(item => Array.isArray(item?.tabs) ? item.tabs.map(tab => tab?.url) : []));
@@ -217,8 +218,14 @@ const handleStash = async (tab, singleTab = false) => {
     }
     const managerTab = await openManager(currentWindowId, !stashData);
     if (stashData) {
-      const tabIds = tabsToStash.map(t => t.id);
       const windowTabs = await chrome.tabs.query({ windowId: currentWindowId });
+      // A tab may have navigated or been pinned while the save was pending.
+      const current = new Map(windowTabs.map(t => [t.id, t]));
+      const tabIds = tabsToStash.filter(t => {
+        const live = current.get(t.id);
+        return live?.url === t.url && !live.pendingUrl && (singleTab || !live.pinned);
+      }).map(t => t.id);
+      if (!tabIds.length) return;
       // Keep the window and its side panel alive when stashing every tab.
       if (windowTabs.every(t => tabIds.includes(t.id))) {
         await chrome.tabs.create({ windowId: currentWindowId });
