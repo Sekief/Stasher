@@ -1364,3 +1364,11 @@ test('Find selects search outside editors and Escape dismisses Undo', async () =
   manager.triggerDocumentEvent('keydown', { key: 'Escape', target: input });
   assert.equal(manager.getElement('notification').popoverOpen, false);
 });
+
+test('legacy stashes without a date still render a readable tab count', () => {
+  const { context } = runManager([]);
+  for (const timestamp of [undefined, null, { toString: false }, 'invalid']) {
+    assert.equal(context.formatTimestamp(timestamp), '');
+  }
+  assert.ok(context.formatTimestamp(0));
+});

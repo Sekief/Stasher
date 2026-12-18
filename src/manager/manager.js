@@ -376,8 +376,9 @@ async function removeTabFromStash(stashId, tabIndex, expected) {
  * Formats an ISO timestamp for display.
  */
 function formatTimestamp(timestamp) {
+  if (typeof timestamp !== 'string' && typeof timestamp !== 'number') return '';
   const date = new Date(timestamp);
-  return isNaN(date.getTime()) ? timestamp : date.toLocaleString();
+  return isNaN(date.getTime()) ? '' : date.toLocaleString();
 }
 
 /**
@@ -427,7 +428,8 @@ function renderViewMode(container, item) {
   // 3. Metadata
   const meta = document.createElement('span');
   meta.className = 'meta-info';
-  meta.textContent = `${tabs.length} ${tabs.length === 1 ? 'tab' : 'tabs'} \u2022 ${formatTimestamp(item.timestamp)}`;
+  const count = `${tabs.length} ${tabs.length === 1 ? 'tab' : 'tabs'}`;
+  meta.textContent = [count, formatTimestamp(item.timestamp)].filter(Boolean).join(' • ');
 
   // 4. Action Buttons
   const actions = document.createElement('div');
