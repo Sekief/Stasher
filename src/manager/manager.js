@@ -35,6 +35,9 @@ const CONFIG = {
   ALLOWED_SCHEMES: ['http:', 'https:', 'chrome-extension:']
 };
 
+const MANAGER_URL = chrome.runtime.getURL('src/manager/manager.html');
+const TAB_DRAG_MIME = 'application/x-stasher-tab';
+
 const PREFERENCE_DEFAULTS = {
   openOnStartup: false,
   keepAfterRestore: false,
@@ -52,7 +55,12 @@ const state = {
   notificationTimeout: null,
   preferences: null,
   preferencesRevision: 0,
-  savingPreferences: new Set()
+  savingPreferences: new Set(),
+  openTabsWindowId: null,
+  openTabsRevision: 0,
+  openTabsTimer: null,
+  draggedTab: null,
+  dropTarget: null
 };
 
 // Storage Helpers
@@ -103,6 +111,8 @@ function getSplitPairs(tabs) {
 // DOM Elements
 const elements = {
   container: document.getElementById('stash-container'),
+  openTabsList: document.getElementById('openTabsList'),
+  openTabsCount: document.getElementById('openTabsCount'),
   collapseAllBtn: document.getElementById('collapseAllBtn'),
   collapseAllIcon: document.getElementById('collapseAllIcon'),
   collapseAllLabel: document.getElementById('collapseAllLabel'),
@@ -229,6 +239,7 @@ function highlightText(element, value) {
 function createStashCard(item) {
   const card = document.createElement('article');
   card.className = 'stash-card';
+  card.dataset.stashId = item.id;
   if (state.collapsedIds.has(item.id)) card.classList.add('collapsed');
 
   const header = document.createElement('div');
@@ -435,6 +446,21 @@ function renderViewMode(container, item) {
   const actions = document.createElement('div');
   actions.className = 'card-actions';
 
+  const btnAdd = document.createElement('button');
+  btnAdd.type = 'button';
+  btnAdd.className = 'primary icon-only add-tab-btn';
+  btnAdd.innerHTML = iconMarkup('add');
+  btnAdd.title = 'Add active tab to this stash';
+  btnAdd.setAttribute('aria-label', `Add active tab to ${item.title || 'stash'}`);
+  btnAdd.onclick = async () => {
+    btnAdd.disabled = true;
+    try {
+      await addActiveTabToStash(item.id);
+    } finally {
+      btnAdd.disabled = false;
+    }
+  };
+
   const btnRestore = document.createElement('button');
   btnRestore.type = 'button';
   btnRestore.className = 'primary icon-only';
@@ -455,7 +481,7 @@ function renderViewMode(container, item) {
   btnDelete.setAttribute('aria-label', `Delete ${item.title || 'stash'}`);
   btnDelete.onclick = () => deleteStash(item.id);
 
-  actions.append(btnRestore, btnDelete);
+  actions.append(btnAdd, btnRestore, btnDelete);
   container.append(collapseBtn, badge, editBtn, meta, actions);
 }
 
@@ -915,6 +941,49 @@ function setupEventListeners() {
   elements.undoBtn.onclick = handleUndo;
   elements.dismissNotificationBtn.onclick = dismissNotification;
 
+  // Live tabs are draggable *inside* the side panel. Native tab-strip drags
+  // do not reach extension pages in Chromium.
+  scheduleOpenTabsRefresh();
+  for (const source of [chrome.tabs.onCreated, chrome.tabs.onRemoved, chrome.tabs.onActivated,
+    chrome.tabs.onAttached, chrome.tabs.onDetached, chrome.tabs.onMoved]) {
+    source.addListener(scheduleOpenTabsRefresh);
+  }
+  chrome.tabs.onUpdated.addListener((_id, changes) => {
+    if (changes.url || changes.title || changes.status) scheduleOpenTabsRefresh();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') scheduleOpenTabsRefresh();
+  });
+  elements.container.addEventListener('dragover', event => {
+    const card = event.target instanceof Element ? event.target.closest('.stash-card') : null;
+    if (!state.draggedTab || !Array.from(event.dataTransfer?.types || []).includes(TAB_DRAG_MIME)) return;
+    setDropTarget(card);
+    if (card) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+    }
+  });
+  elements.container.addEventListener('drop', event => {
+    const card = event.target instanceof Element ? event.target.closest('.stash-card') : null;
+    if (!card || !state.draggedTab) return;
+    event.preventDefault();
+    const expected = JSON.stringify(state.draggedTab);
+    const actual = event.dataTransfer?.getData(TAB_DRAG_MIME);
+    const { tabId, windowId } = state.draggedTab;
+    resetDragUI();
+    if (expected !== actual) {
+      showNotification('Could not identify the dragged tab. Try again.');
+      return;
+    }
+    void requestAddTabToStash(card.dataset.stashId, tabId, windowId);
+  });
+  document.addEventListener('dragover', event => {
+    if (state.dropTarget && !(event.target instanceof Element && event.target.closest('.stash-card'))) {
+      setDropTarget(null);
+    }
+  });
+  document.addEventListener('dragend', resetDragUI);
+
   for (const type of ['pointerenter', 'pointerleave', 'focusin', 'focusout']) {
     elements.notification.addEventListener(type, scheduleDismissal);
   }
@@ -954,6 +1023,137 @@ function setupEventListeners() {
     elements.searchInput.focus();
     elements.searchInput.select();
   });
+}
+
+function setDropTarget(card) {
+  if (state.dropTarget === card) return;
+  state.dropTarget?.classList.remove('drop-target');
+  state.dropTarget = card;
+  card?.classList.add('drop-target');
+}
+
+function resetDragUI() {
+  state.draggedTab = null;
+  setDropTarget(null);
+  scheduleOpenTabsRefresh();
+}
+
+function scheduleOpenTabsRefresh() {
+  clearTimeout(state.openTabsTimer);
+  state.openTabsTimer = setTimeout(refreshOpenTabs, 80);
+}
+
+async function refreshOpenTabs() {
+  if (state.draggedTab) return; // Do not replace the element currently being dragged.
+  const revision = ++state.openTabsRevision;
+  try {
+    const windowId = state.openTabsWindowId ?? (await chrome.windows.getCurrent()).id;
+    if (revision !== state.openTabsRevision) return;
+    state.openTabsWindowId = windowId;
+    const tabs = await chrome.tabs.query({ windowId });
+    if (revision !== state.openTabsRevision || state.draggedTab) return;
+    const openTabs = tabs.filter(tab => Number.isSafeInteger(tab.id) &&
+      isAllowedTabUrl(tab.url) && tab.url !== MANAGER_URL && !tab.pendingUrl);
+    elements.openTabsCount.textContent = String(openTabs.length);
+    if (!openTabs.length) {
+      const empty = document.createElement('li');
+      empty.className = 'open-tabs-empty';
+      empty.textContent = 'No open tabs available to stash.';
+      elements.openTabsList.replaceChildren(empty);
+      return;
+    }
+    elements.openTabsList.replaceChildren(...openTabs.map(createOpenTabRow));
+  } catch (error) {
+    console.error('Error loading open tabs:', error);
+    if (revision === state.openTabsRevision) {
+      const notice = document.createElement('li');
+      notice.className = 'open-tabs-empty';
+      notice.textContent = 'Could not load open tabs.';
+      elements.openTabsList.replaceChildren(notice);
+    }
+  }
+}
+
+function createOpenTabRow(tab) {
+  const li = document.createElement('li');
+  const row = document.createElement('button');
+  row.type = 'button';
+  row.className = 'open-tab-row';
+  row.draggable = true;
+  row.title = 'Drag onto a stash, or click to activate this tab';
+  row.setAttribute('aria-label', `${tab.title || tab.url}: activate tab, or drag onto a stash`);
+
+  const icon = document.createElement('span');
+  icon.className = 'link-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  const favicon = document.createElement('img');
+  favicon.className = 'link-favicon';
+  favicon.alt = '';
+  favicon.loading = 'lazy';
+  favicon.src = chrome.runtime.getURL(`_favicon/?pageUrl=${encodeURIComponent(tab.url)}&size=32`);
+  favicon.onerror = () => {
+    icon.replaceChildren();
+    icon.classList.add('link-icon-fallback');
+    icon.textContent = (tab.title?.trim() || tab.url).charAt(0).toLocaleUpperCase();
+  };
+  icon.appendChild(favicon);
+
+  const labels = document.createElement('span');
+  labels.className = 'open-tab-labels';
+  const title = document.createElement('span');
+  title.textContent = tab.title || tab.url;
+  const hostname = document.createElement('small');
+  hostname.textContent = new URL(tab.url).hostname || 'Extension page';
+  labels.append(title, hostname);
+  row.append(icon, labels);
+  row.onclick = () => chrome.tabs.update(tab.id, { active: true })
+    .catch(error => console.error('Could not activate tab:', error));
+  row.addEventListener('dragstart', event => {
+    if (!event.dataTransfer) return;
+    state.draggedTab = { tabId: tab.id, windowId: tab.windowId, token: crypto.randomUUID() };
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData(TAB_DRAG_MIME, JSON.stringify(state.draggedTab));
+  });
+  li.appendChild(row);
+  return li;
+}
+
+async function requestAddTabToStash(stashId, tabId, windowId) {
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'add-tab-to-stash', stashId, tabId, windowId });
+    const messages = {
+      saved: 'Tab added to stash and closed.',
+      'saved-but-open': 'Tab saved, but it could not be closed. The open tab was kept.',
+      duplicate: 'This URL is already saved. The open tab was kept.',
+      full: 'This stash already has 500 tabs. The open tab was kept.',
+      'missing-stash': 'This stash no longer exists. The tab was kept open.',
+      'tab-changed': 'The tab changed while saving. The open tab was kept.',
+      'invalid-tab': 'This tab cannot be stashed. The tab was kept open.',
+      error: 'Could not save the tab. The open tab was kept.'
+    };
+    showNotification(messages[result?.status] || messages.error);
+  } catch (error) {
+    console.error('Error adding tab to stash:', error);
+    showNotification('Could not save the tab. The open tab was kept.');
+  } finally {
+    scheduleOpenTabsRefresh();
+  }
+}
+
+async function addActiveTabToStash(stashId) {
+  try {
+    const windowId = state.openTabsWindowId ?? (await chrome.windows.getCurrent()).id;
+    state.openTabsWindowId = windowId;
+    const [tab] = await chrome.tabs.query({ windowId, active: true });
+    if (!tab || tab.url === MANAGER_URL || !isAllowedTabUrl(tab.url) || tab.pendingUrl) {
+      showNotification('Open an http(s) tab, then try adding it to this stash.');
+      return;
+    }
+    await requestAddTabToStash(stashId, tab.id, windowId);
+  } catch (error) {
+    console.error('Error finding active tab:', error);
+    showNotification('Could not find the active tab. Nothing was changed.');
+  }
 }
 
 async function showSettings() {
