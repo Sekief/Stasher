@@ -229,6 +229,7 @@ function highlightText(element, value) {
 function createStashCard(item) {
   const card = document.createElement('article');
   card.className = 'stash-card';
+  card.dataset.stashId = item.id;
   if (state.collapsedIds.has(item.id)) card.classList.add('collapsed');
 
   const header = document.createElement('div');
@@ -265,6 +266,7 @@ function createStashCard(item) {
   }
 
   card.append(header, ul);
+  setupCardDropZone(card, item.id);
   return card;
 }
 
