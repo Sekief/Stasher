@@ -300,7 +300,13 @@ button.danger:hover { background-color: color-mix(in srgb, var(--red) 12%, trans
 
 .stash-card {
   overflow: hidden;
-  transition: background-color 0.3s;
+  transition: background-color 0.3s, border-color 0.15s, box-shadow 0.15s;
+}
+
+.stash-card.drag-over {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--blue) 35%, transparent);
+  background-color: color-mix(in srgb, var(--blue) 6%, var(--surface));
 }
 
 .stash-card.collapsed .link-list {
@@ -709,11 +715,6 @@ textarea {
   .meta-info {
     grid-area: 2 / 1 / 3 / 3;
     margin: 0;
-  }
-  .stash-card.drag-over {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--blue) 35%, transparent);
-  background-color: color-mix(in srgb, var(--blue) 6%, var(--surface));
   }
 
   .edit-container {
