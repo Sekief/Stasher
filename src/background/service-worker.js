@@ -6,7 +6,6 @@ const CONFIG = {
   MANAGER_PATH: 'src/manager/manager.html',
   STORAGE_KEY: 'stashedItems',
   TAB_MENU_ID: 'stash-tab',
-  MAX_TABS_PER_STASH: 500,
   IGNORED_URLS: [
     'chrome://newtab/',
     'about:blank'
@@ -83,35 +82,10 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 /**
- * Saved split IDs can outlive the browser session that assigned them. If a
- * newly added pair reuses an ID already in the stash, give that incoming pair
- * a fresh ID without changing either pair's membership or the older tabs.
- */
-function avoidSplitIdCollisions(existingTabs, incomingTabs) {
-  const existing = new Set(existingTabs.map(tab => tab?.splitViewId)
-    .filter(id => Number.isSafeInteger(id) && id >= 0));
-  if (!existing.size) return incomingTabs;
-  const occupied = new Set([...existing, ...incomingTabs.map(tab => tab.splitViewId)]);
-  const replacements = new Map();
-  let nextId = 0;
-  return incomingTabs.map(tab => {
-    const id = tab.splitViewId;
-    if (!existing.has(id)) return tab;
-    if (!replacements.has(id)) {
-      while (occupied.has(nextId)) nextId++;
-      replacements.set(id, nextId);
-      occupied.add(nextId);
-    }
-    return { ...tab, splitViewId: replacements.get(id) };
-  });
-}
-
-/**
- * Saves a stash item to local storage. Named native groups append only URLs
- * not already in the matching saved group. Unnamed and loose stashes retain
- * their original create-new behavior.
+ * Saves a stash item to local storage, or adds new URLs to an existing stash
+ * with exactly the same name when the incoming browser group is named.
  * @param {Object} dataItem - The stash item to save.
- * @param {boolean} mergeByTitle - Whether this group had an explicit name.
+ * @param {boolean} mergeByTitle - Whether the browser group has a real name.
  */
 // The shared lock serializes stashes that arrive from separate browser events.
 const saveToStorage = (dataItem, mergeByTitle = false) => navigator.locks.request('stasher-storage', async () => {
@@ -119,18 +93,16 @@ const saveToStorage = (dataItem, mergeByTitle = false) => navigator.locks.reques
   const items = result[CONFIG.STORAGE_KEY];
   if (!Array.isArray(items)) throw new Error('Invalid stash storage');
 
-  // Newest matching group wins; don't merge with a loose stash merely renamed
-  // to the same title, and don't modify or delete older duplicate stashes.
-  const target = mergeByTitle && dataItem.type === 'group'
-    ? items.find(item => item?.type === 'group' && item.title === dataItem.title && Array.isArray(item.tabs))
+  // Exact, case-sensitive match; reuse the first (newest) matching stash.
+  // Never merge unnamed groups using the displayed "Untitled Group" fallback.
+  const matchingStash = mergeByTitle
+    ? items.find(item => item?.title === dataItem.title && Array.isArray(item.tabs))
     : null;
   let tabs = dataItem.tabs;
-  if (target || result.skipDuplicates === true) {
-    // The per-target check is unconditional. The global check remains an
-    // optional preference, as it was before this change.
-    const urls = new Set((result.skipDuplicates === true
+  if (matchingStash || result.skipDuplicates === true) {
+    const urls = new Set(result.skipDuplicates === true
       ? items.flatMap(item => Array.isArray(item?.tabs) ? item.tabs.map(tab => tab?.url) : [])
-      : target.tabs.map(tab => tab?.url)));
+      : matchingStash.tabs.map(tab => tab?.url));
     tabs = tabs.filter(tab => {
       if (urls.has(tab.url)) return false;
       urls.add(tab.url);
@@ -139,12 +111,25 @@ const saveToStorage = (dataItem, mergeByTitle = false) => navigator.locks.reques
   }
   if (tabs.length === 0) return;
 
-  if (target) {
-    // Do not close source tabs unless all new URLs fit and storage succeeds.
-    if (target.tabs.length + tabs.length > CONFIG.MAX_TABS_PER_STASH) {
-      throw new Error('Matching stash is full; source tabs were kept open');
-    }
-    target.tabs.push(...avoidSplitIdCollisions(target.tabs, tabs));
+  if (matchingStash) {
+    // Saved split-view IDs can be reused by the browser. Keep old and new
+    // split pairs distinct when appending tabs to an existing stash.
+    const oldIds = new Set(matchingStash.tabs.map(tab => tab?.splitViewId)
+      .filter(id => Number.isSafeInteger(id) && id >= 0));
+    const usedIds = new Set([...oldIds, ...tabs.map(tab => tab.splitViewId)]);
+    const replacements = new Map();
+    let nextId = 0;
+    tabs = tabs.map(tab => {
+      const id = tab.splitViewId;
+      if (!oldIds.has(id)) return tab;
+      if (!replacements.has(id)) {
+        while (usedIds.has(nextId)) nextId++;
+        replacements.set(id, nextId);
+        usedIds.add(nextId);
+      }
+      return { ...tab, splitViewId: replacements.get(id) };
+    });
+    matchingStash.tabs.push(...tabs);
     await chrome.storage.local.set({ [CONFIG.STORAGE_KEY]: items });
   } else {
     await chrome.storage.local.set({ [CONFIG.STORAGE_KEY]: [{ ...dataItem, tabs }, ...items] });
@@ -182,95 +167,6 @@ const filterStashableTabs = (tabs, allowPinned = false) => {
     }
   });
 };
-
-/**
- * Moves one explicitly chosen open tab into an existing saved stash.
- * Serialize both the per-tab operation and the shared storage update. Save
- * first, and close the live tab only if it still has the URL we saved.
- */
-async function addTabToExistingStash({ stashId, tabId, windowId }) {
-  if (typeof stashId !== 'string' || !stashId ||
-      !Number.isSafeInteger(tabId) || tabId < 0 ||
-      !Number.isSafeInteger(windowId) || windowId < 0) {
-    return { status: 'invalid-tab' };
-  }
-
-  return navigator.locks.request(`stasher-add-tab:${tabId}`, async () => {
-    let tab;
-    try {
-      tab = await chrome.tabs.get(tabId);
-    } catch {
-      return { status: 'invalid-tab' };
-    }
-    if (tab.windowId !== windowId || tab.pendingUrl ||
-        filterStashableTabs([tab], true).length !== 1) {
-      return { status: 'invalid-tab' };
-    }
-    const savedUrl = tab.url;
-
-    const result = await navigator.locks.request('stasher-storage', async () => {
-      const live = await chrome.tabs.get(tabId).catch(() => null);
-      if (!live || live.windowId !== windowId || live.pendingUrl || live.url !== savedUrl) {
-        return { status: 'tab-changed' };
-      }
-      const values = await chrome.storage.local.get({ [CONFIG.STORAGE_KEY]: [], skipDuplicates: false });
-      const items = values[CONFIG.STORAGE_KEY];
-      if (!Array.isArray(items)) throw new Error('Invalid stash storage');
-      const stash = items.find(item => item?.id === stashId);
-      if (!stash || !Array.isArray(stash.tabs)) return { status: 'missing-stash' };
-      // Dropping a second tab with the same exact URL must not duplicate a
-      // page in this stash, even when global duplicate skipping is disabled.
-      if (stash.tabs.some(saved => saved?.url === savedUrl)) return { status: 'duplicate' };
-      if (stash.tabs.length >= CONFIG.MAX_TABS_PER_STASH) return { status: 'full' };
-      if (values.skipDuplicates === true && items.some(item =>
-        Array.isArray(item?.tabs) && item.tabs.some(saved => saved?.url === savedUrl))) {
-        return { status: 'duplicate' };
-      }
-      // One tab on its own cannot form a split pair. Preserve only its title and URL.
-      stash.tabs.push({ title: live.title || savedUrl, url: savedUrl });
-      await chrome.storage.local.set({ [CONFIG.STORAGE_KEY]: items });
-      return { status: 'saved' };
-    });
-    if (result.status !== 'saved') return result;
-
-    // If the user navigated while we were saving, the link is saved but the
-    // changed tab must remain open. Never close a different tab by accident.
-    const live = await chrome.tabs.get(tabId).catch(() => null);
-    if (!live) return { status: 'saved' };
-    if (live.windowId !== windowId || live.pendingUrl || live.url !== savedUrl) {
-      return { status: 'saved-but-open' };
-    }
-    try {
-      const windowTabs = await chrome.tabs.query({ windowId });
-      if (windowTabs.length === 1) {
-        // Chrome would close the window (and its panel) with its last tab.
-        await chrome.tabs.create({ windowId, active: true });
-      }
-      await chrome.tabs.remove(tabId);
-      // An unload confirmation can keep a tab alive after removal is requested.
-      return await chrome.tabs.get(tabId).then(
-        () => ({ status: 'saved-but-open' }),
-        () => ({ status: 'saved' })
-      );
-    } catch (error) {
-      console.warn('Tab was saved but could not be closed:', error);
-      return { status: 'saved-but-open' };
-    }
-  });
-}
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message?.type !== 'add-tab-to-stash') return;
-  if (sender.id !== chrome.runtime.id || sender.url !== MANAGER_URL) {
-    sendResponse({ status: 'error' });
-    return;
-  }
-  addTabToExistingStash(message).then(sendResponse).catch(error => {
-    console.error('Could not add tab to stash:', error);
-    sendResponse({ status: 'error' });
-  });
-  return true; // Keep the reply channel open during storage and tab operations.
-});
 
 /**
  * Stashes tabs using the tab's current browser context.
@@ -350,9 +246,8 @@ const handleStash = async (tab, singleTab = false) => {
     }
 
     if (stashData) {
-      // Only groups with a real, nonempty name are eligible for an exact-name
-      // merge. The displayed fallback "Untitled Group" is not a name.
       // Persist before closing any tabs so a storage failure cannot lose them.
+      // Only a real Chrome group title can match an existing stash by name.
       await saveToStorage(stashData, Boolean(tabGroup?.title));
     }
     const managerTab = await openManager(currentWindowId, !stashData);
