@@ -190,6 +190,139 @@ async function loadStashes(items) {
     elements.container.appendChild(p);
   }
 }
+function setupCardDropZone(card, stashId) {
+  let dragDepth = 0;
+
+  card.addEventListener('dragenter', (e) => {
+    if (!hasValidDropData(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepth++;
+    card.classList.add('drag-over');
+  });
+
+  card.addEventListener('dragover', (e) => {
+    if (!hasValidDropData(e.dataTransfer)) return;
+    e.preventDefault(); // Imprescindible para permitir el 'drop'
+    e.dataTransfer.dropEffect = 'move';
+  });
+
+  card.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) card.classList.remove('drag-over');
+  });
+
+  card.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    card.classList.remove('drag-over');
+
+    const dropped = extractDroppedUrlAndTitle(e.dataTransfer);
+    if (!dropped || !isAllowedTabUrl(dropped.url)) {
+      showNotification('Unsupported URL or item.');
+      return;
+    }
+
+    await addDroppedTabToStash(stashId, dropped);
+  });
+}
+
+function hasValidDropData(dt) {
+  if (!dt?.types) return false;
+  return dt.types.includes('text/uri-list') || dt.types.includes('text/plain');
+}
+
+/**
+ * Extrae la URL (y título si viene en text/html o marcador) del elemento arrastrado.
+ */
+function extractDroppedUrlAndTitle(dt) {
+  const uriList = dt.getData('text/uri-list');
+  let url = '';
+  if (uriList) {
+    // text/uri-list puede traer comentarios con '#' o varias líneas
+    url = uriList.split(/\r?\n/).find(line => line.trim() && !line.startsWith('#'))?.trim() || '';
+  }
+  if (!url) {
+    url = dt.getData('text/plain')?.trim() || '';
+  }
+  if (!url) return null;
+
+  // Intentar sacar el título si se arrastró un enlace HTML (<a>Título</a>)
+  let title = '';
+  const html = dt.getData('text/html');
+  if (html) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    title = doc.querySelector('a')?.textContent?.trim() || '';
+  }
+
+  return { url, title };
+}
+
+/**
+ * Añade la URL al grupo elegido. Si corresponde a una pestaña abierta en la
+ * ventana actual, toma su título real y cierra la pestaña (comportamiento Stash).
+ */
+async function addDroppedTabToStash(stashId, { url, title }) {
+  try {
+    const currentWindow = await chrome.windows.getCurrent();
+    const openTabs = await chrome.tabs.query({ windowId: currentWindow.id });
+    const managerUrl = chrome.runtime.getURL('src/manager/manager.html');
+
+    // Prioriza la pestaña activa si coincide con la URL, o cualquier otra pestaña abierta con esa URL
+    const matchingTab =
+      openTabs.find(t => t.active && t.url === url && t.url !== managerUrl) ||
+      openTabs.find(t => t.url === url && t.url !== managerUrl);
+
+    const finalTitle = (matchingTab?.title || title || url).slice(0, CONFIG.MAX_TITLE_LENGTH);
+
+    let status = 'error';
+    await updateStashItems(async (items) => {
+      const target = items.find(i => i.id === stashId);
+      if (!target || !Array.isArray(target.tabs)) return null;
+
+      if (target.tabs.length >= CONFIG.MAX_TABS_PER_STASH) {
+        status = 'full';
+        return null;
+      }
+
+      const prefs = await getPreferences();
+      if (prefs.skipDuplicates && target.tabs.some(t => t.url === url)) {
+        status = 'duplicate';
+        return null;
+      }
+
+      target.tabs.push({
+        title: finalTitle,
+        url
+      });
+      status = 'added';
+      return items;
+    });
+
+    if (status === 'full') {
+      showNotification(`Group reached the ${CONFIG.MAX_TABS_PER_STASH} tabs limit.`);
+      return;
+    }
+    if (status === 'duplicate') {
+      showNotification('Tab is already in this stash.');
+      return;
+    }
+
+    if (status === 'added') {
+      // Si la pestaña estaba abierta en esta ventana (y no está fijada), la cerramos al hacer stash
+      if (matchingTab && !matchingTab.pinned) {
+        // Evitar cerrar la ventana entera si era la última pestaña abierta
+        if (openTabs.length <= 1) {
+          await chrome.tabs.create({ windowId: currentWindow.id });
+        }
+        await chrome.tabs.remove(matchingTab.id);
+      }
+      showNotification('Tab added to stash.');
+    }
+  } catch (error) {
+    console.error('Error adding dropped tab to stash:', error);
+    showNotification('Could not add tab to stash.');
+  }
+}
 
 function rankStashesByQuery(items, query) {
   const normalizedQuery = String(query || '').trim().toLocaleLowerCase();
