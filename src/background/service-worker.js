@@ -136,6 +136,92 @@ const filterStashableTabs = (tabs, allowPinned = false) => {
 };
 
 /**
+ * Moves one explicitly chosen open tab into an existing saved stash.
+ * Serialize both the per-tab operation and the shared storage update. Save
+ * first, and close the live tab only if it still has the URL we saved.
+ */
+async function addTabToExistingStash({ stashId, tabId, windowId }) {
+  if (typeof stashId !== 'string' || !stashId ||
+      !Number.isSafeInteger(tabId) || tabId < 0 ||
+      !Number.isSafeInteger(windowId) || windowId < 0) {
+    return { status: 'invalid-tab' };
+  }
+
+  return navigator.locks.request(`stasher-add-tab:${tabId}`, async () => {
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch {
+      return { status: 'invalid-tab' };
+    }
+    if (tab.windowId !== windowId || tab.pendingUrl ||
+        filterStashableTabs([tab], true).length !== 1) {
+      return { status: 'invalid-tab' };
+    }
+    const savedUrl = tab.url;
+
+    const result = await navigator.locks.request('stasher-storage', async () => {
+      const live = await chrome.tabs.get(tabId).catch(() => null);
+      if (!live || live.windowId !== windowId || live.pendingUrl || live.url !== savedUrl) {
+        return { status: 'tab-changed' };
+      }
+      const values = await chrome.storage.local.get({ [CONFIG.STORAGE_KEY]: [], skipDuplicates: false });
+      const items = values[CONFIG.STORAGE_KEY];
+      if (!Array.isArray(items)) throw new Error('Invalid stash storage');
+      const stash = items.find(item => item?.id === stashId);
+      if (!stash || !Array.isArray(stash.tabs)) return { status: 'missing-stash' };
+      if (stash.tabs.length >= 500) return { status: 'full' };
+      if (values.skipDuplicates === true && items.some(item =>
+        Array.isArray(item?.tabs) && item.tabs.some(saved => saved?.url === savedUrl))) {
+        return { status: 'duplicate' };
+      }
+      // One tab on its own cannot form a split pair. Preserve only its title and URL.
+      stash.tabs.push({ title: live.title || savedUrl, url: savedUrl });
+      await chrome.storage.local.set({ [CONFIG.STORAGE_KEY]: items });
+      return { status: 'saved' };
+    });
+    if (result.status !== 'saved') return result;
+
+    // If the user navigated while we were saving, the link is saved but the
+    // changed tab must remain open. Never close a different tab by accident.
+    const live = await chrome.tabs.get(tabId).catch(() => null);
+    if (!live) return { status: 'saved' };
+    if (live.windowId !== windowId || live.pendingUrl || live.url !== savedUrl) {
+      return { status: 'saved-but-open' };
+    }
+    try {
+      const windowTabs = await chrome.tabs.query({ windowId });
+      if (windowTabs.length === 1) {
+        // Chrome would close the window (and its panel) with its last tab.
+        await chrome.tabs.create({ windowId, active: true });
+      }
+      await chrome.tabs.remove(tabId);
+      // An unload confirmation can keep a tab alive after removal is requested.
+      return await chrome.tabs.get(tabId).then(
+        () => ({ status: 'saved-but-open' }),
+        () => ({ status: 'saved' })
+      );
+    } catch (error) {
+      console.warn('Tab was saved but could not be closed:', error);
+      return { status: 'saved-but-open' };
+    }
+  });
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type !== 'add-tab-to-stash') return;
+  if (sender.id !== chrome.runtime.id || sender.url !== MANAGER_URL) {
+    sendResponse({ status: 'error' });
+    return;
+  }
+  addTabToExistingStash(message).then(sendResponse).catch(error => {
+    console.error('Could not add tab to stash:', error);
+    sendResponse({ status: 'error' });
+  });
+  return true; // Keep the reply channel open during storage and tab operations.
+});
+
+/**
  * Stashes tabs using the tab's current browser context.
  * @param {object} tab - The tab whose context (window/group) drives the stash.
  * @param {boolean} singleTab - Whether to stash only this tab.
