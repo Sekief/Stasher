@@ -58,6 +58,9 @@
     <symbol id="icon-edit" viewBox="3 3 18 18">
       <path d="m18.38 8.45-9.42 9.41a2 2 0 0 1-1.02.55L5 19l.59-2.94a2 2 0 0 1 .55-1.02l9.41-9.42m2.83 2.83 1.41-1.41a1 1 0 0 0 0-1.42l-1.41-1.41a1 1 0 0 0-1.42 0l-1.41 1.41m2.83 2.83-2.83-2.83" />
     </symbol>
+    <symbol id="icon-add" viewBox="3 3 18 18">
+      <path d="M12 4v16M4 12h16" />
+    </symbol>
     <symbol id="icon-collapse-all" viewBox="3 3 18 18">
       <path d="m7 4 5 5 5-5M7 20l5-5 5 5" />
     </symbol>
@@ -98,6 +101,12 @@
     </div>
   </header>
   <input type="file" id="importFile" accept=".json,.txt" hidden aria-label="Import Stasher JSON or OneTab text file">
+
+  <details class="open-tabs-panel" open>
+    <summary>Open tabs <span id="openTabsCount" class="open-tabs-count">0</span></summary>
+    <p class="open-tabs-help">Drag an open tab below onto a stash. Use + on a stash to add the active tab.</p>
+    <ul id="openTabsList" class="open-tabs-list" aria-label="Open tabs in this window"></ul>
+  </details>
 
   <main id="stash-container" tabindex="-1" aria-live="polite">
   </main>
