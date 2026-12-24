@@ -16,16 +16,6 @@ const CONFIG = {
 const MANAGER_URL = chrome.runtime.getURL(CONFIG.MANAGER_PATH);
 const UNGROUPED_ID = -1;
 
-// Status tools can prepend an emoji to a Chrome group name. Ignore only
-// leading icons for optional title matching; never alter the saved title.
-const LEADING_GROUP_ICONS = /^(?:[ \t]*(?:\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}[\uFE0E\uFE0F]?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}[\uFE0E\uFE0F]?\p{Emoji_Modifier}?)*))+[ \t]*/u;
-const comparableGroupTitle = (title, ignoreIcons) => {
-  if (!ignoreIcons || typeof title !== 'string') return title;
-  const withoutIcons = title.replace(LEADING_GROUP_ICONS, '');
-  // Emoji-only titles must not all collapse to the same empty key.
-  return withoutIcons || title;
-};
-
 /**
  * Opens or focuses the manager tab unless its side panel is visible.
  * @param {number} windowId - The ID of the window to open the manager in.
@@ -92,26 +82,41 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 /**
+ * Remove one leading emoji grapheme (and its following spaces), not an arbitrary
+ * number of characters: plain names must keep matching exactly.
+ */
+const withoutLeadingGroupIcon = title => {
+  const text = title.trimStart();
+  const first = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    .segment(text)[Symbol.iterator]().next().value?.segment;
+  if (!first || !/^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[0-9#*]\uFE0F?\u20E3)/u.test(first)) return title;
+  const name = text.slice(first.length).trimStart();
+  return name || title; // Never treat two icon-only titles as the same empty name.
+};
+
+/**
  * Saves a stash item to local storage, or adds new URLs to an existing stash
- * with exactly the same name when the incoming browser group is named.
+ * with the same name when the incoming browser group is named.
  * @param {Object} dataItem - The stash item to save.
  * @param {boolean} mergeByTitle - Whether the browser group has a real name.
  */
 // The shared lock serializes stashes that arrive from separate browser events.
 const saveToStorage = (dataItem, mergeByTitle = false) => navigator.locks.request('stasher-storage', async () => {
   const result = await chrome.storage.local.get({
-    [CONFIG.STORAGE_KEY]: [], skipDuplicates: false, ignoreGroupTitleIcons: false
+    [CONFIG.STORAGE_KEY]: [], skipDuplicates: false, ignoreLeadingGroupIcon: false
   });
   const items = result[CONFIG.STORAGE_KEY];
   if (!Array.isArray(items)) throw new Error('Invalid stash storage');
 
-  // Case-sensitive match against the newest stash; optionally ignore only
-  // leading icons. Never merge unnamed Chrome groups or change display names.
-  const ignoreIcons = result.ignoreGroupTitleIcons === true;
-  const titleToMatch = mergeByTitle ? comparableGroupTitle(dataItem.title, ignoreIcons) : null;
+  // Exact and case-sensitive by default; optionally disregard one leading icon
+  // on either title. Keep the first matching stash and its original metadata.
+  // Never merge unnamed groups using the displayed "Untitled Group" fallback.
+  const ignoreIcon = result.ignoreLeadingGroupIcon === true;
+  const incomingTitle = mergeByTitle && ignoreIcon
+    ? withoutLeadingGroupIcon(dataItem.title) : dataItem.title;
   const matchingStash = mergeByTitle
-    ? items.find(item => typeof item?.title === 'string' && Array.isArray(item.tabs) &&
-      comparableGroupTitle(item.title, ignoreIcons) === titleToMatch)
+    ? items.find(item => item?.type === 'group' && typeof item.title === 'string' && Array.isArray(item.tabs) &&
+        (ignoreIcon ? withoutLeadingGroupIcon(item.title) : item.title) === incomingTitle)
     : null;
   let tabs = dataItem.tabs;
   if (matchingStash || result.skipDuplicates === true) {
