@@ -16,6 +16,16 @@ const CONFIG = {
 const MANAGER_URL = chrome.runtime.getURL(CONFIG.MANAGER_PATH);
 const UNGROUPED_ID = -1;
 
+// Status tools can prepend an emoji to a Chrome group name. Ignore only
+// leading icons for optional title matching; never alter the saved title.
+const LEADING_GROUP_ICONS = /^(?:[ \t]*(?:\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}[\uFE0E\uFE0F]?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}[\uFE0E\uFE0F]?\p{Emoji_Modifier}?)*))+[ \t]*/u;
+const comparableGroupTitle = (title, ignoreIcons) => {
+  if (!ignoreIcons || typeof title !== 'string') return title;
+  const withoutIcons = title.replace(LEADING_GROUP_ICONS, '');
+  // Emoji-only titles must not all collapse to the same empty key.
+  return withoutIcons || title;
+};
+
 /**
  * Opens or focuses the manager tab unless its side panel is visible.
  * @param {number} windowId - The ID of the window to open the manager in.
@@ -89,14 +99,19 @@ chrome.runtime.onStartup.addListener(async () => {
  */
 // The shared lock serializes stashes that arrive from separate browser events.
 const saveToStorage = (dataItem, mergeByTitle = false) => navigator.locks.request('stasher-storage', async () => {
-  const result = await chrome.storage.local.get({ [CONFIG.STORAGE_KEY]: [], skipDuplicates: false });
+  const result = await chrome.storage.local.get({
+    [CONFIG.STORAGE_KEY]: [], skipDuplicates: false, ignoreGroupTitleIcons: false
+  });
   const items = result[CONFIG.STORAGE_KEY];
   if (!Array.isArray(items)) throw new Error('Invalid stash storage');
 
-  // Exact, case-sensitive match; reuse the first (newest) matching stash.
-  // Never merge unnamed groups using the displayed "Untitled Group" fallback.
+  // Case-sensitive match against the newest stash; optionally ignore only
+  // leading icons. Never merge unnamed Chrome groups or change display names.
+  const ignoreIcons = result.ignoreGroupTitleIcons === true;
+  const titleToMatch = mergeByTitle ? comparableGroupTitle(dataItem.title, ignoreIcons) : null;
   const matchingStash = mergeByTitle
-    ? items.find(item => item?.title === dataItem.title && Array.isArray(item.tabs))
+    ? items.find(item => typeof item?.title === 'string' && Array.isArray(item.tabs) &&
+      comparableGroupTitle(item.title, ignoreIcons) === titleToMatch)
     : null;
   let tabs = dataItem.tabs;
   if (matchingStash || result.skipDuplicates === true) {
