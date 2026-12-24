@@ -157,8 +157,8 @@
         <input id="skipDuplicates" class="settings-switch" type="checkbox" role="switch" aria-describedby="duplicates-default duplicates-description" disabled>
       </div>
       <div class="settings-row">
-        <div><label for="ignoreLeadingGroupIcon">Ignore leading icons when merging groups</label><p id="group-icon-default">Default: Group names must match exactly.</p><p id="group-icon-description">When enabled, ignores one leading emoji/icon and spaces, if present, in either group name.</p></div>
-        <input id="ignoreLeadingGroupIcon" class="settings-switch" type="checkbox" role="switch" aria-describedby="group-icon-default group-icon-description" disabled>
+        <div><label for="matchGroupNameSuffix">Merge groups with matching name endings</label><p id="group-ending-default">Default: Full group names must match.</p><p id="group-ending-description">When enabled, compares the end of the shorter name (8/10, 15/20, or 20/25 characters). Short names require an exact match; different prefixes can merge.</p></div>
+        <input id="matchGroupNameSuffix" class="settings-switch" type="checkbox" role="switch" aria-describedby="group-ending-default group-ending-description" disabled>
       </div>
       <div class="settings-row">
         <div><label for="editOnDoubleClick">Double-click stash titles to edit</label><p id="edit-default">Default: Double-click restores the stash.</p></div>
