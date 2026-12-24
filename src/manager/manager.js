@@ -32,8 +32,10 @@ const CONFIG = {
   MAX_IMPORT_BYTES: 1024 * 1024,
   MAX_IMPORT_ITEMS: 1000,
   MAX_TABS_PER_STASH: 500,
-  ALLOWED_SCHEMES: ['http:', 'https:', 'chrome-extension:']
+  ALLOWED_SCHEMES: ['http:', 'https:', 'chrome-extension:'],
+  OPEN_TAB_DRAG_TYPE: 'application/x-stasher-open-tab'
 };
+const MANAGER_URL = chrome.runtime.getURL('src/manager/manager.html');
 
 const PREFERENCE_DEFAULTS = {
   openOnStartup: false,
@@ -52,7 +54,10 @@ const state = {
   notificationTimeout: null,
   preferences: null,
   preferencesRevision: 0,
-  savingPreferences: new Set()
+  savingPreferences: new Set(),
+  draggedOpenTab: null,
+  savingOpenTabIds: new Set(),
+  openTabsRevision: 0
 };
 
 // Storage Helpers
@@ -103,6 +108,8 @@ function getSplitPairs(tabs) {
 // DOM Elements
 const elements = {
   container: document.getElementById('stash-container'),
+  openTabsList: document.getElementById('open-tabs-list'),
+  openTabsCount: document.getElementById('open-tabs-count'),
   collapseAllBtn: document.getElementById('collapseAllBtn'),
   collapseAllIcon: document.getElementById('collapseAllIcon'),
   collapseAllLabel: document.getElementById('collapseAllLabel'),
@@ -132,6 +139,7 @@ const iconMarkup = (name) =>
 
 // Initial Load
 loadStashes();
+refreshOpenTabs();
 
 // Listen for local storage changes to update UI
 chrome.storage.onChanged.addListener((changes, namespace) => {
@@ -229,6 +237,7 @@ function highlightText(element, value) {
 function createStashCard(item) {
   const card = document.createElement('article');
   card.className = 'stash-card';
+  card.dataset.stashId = item.id;
   if (state.collapsedIds.has(item.id)) card.classList.add('collapsed');
 
   const header = document.createElement('div');
@@ -266,6 +275,250 @@ function createStashCard(item) {
 
   card.append(header, ul);
   return card;
+}
+
+// Browser tab-strip drags do not always provide a tab ID to extension pages.
+// The panel's own open-tab list carries a one-time token, so we can safely
+// identify and close exactly the tab the user dragged after saving it.
+async function refreshOpenTabs() {
+  const revision = ++state.openTabsRevision;
+  try {
+    const window = await chrome.windows.getCurrent();
+    const tabs = await chrome.tabs.query({ windowId: window.id });
+    if (revision !== state.openTabsRevision || state.draggedOpenTab) return;
+    const available = tabs.filter(tab =>
+      Number.isInteger(tab.id) && tab.windowId === window.id && !tab.pendingUrl &&
+      isAllowedTabUrl(tab.url) && tab.url !== MANAGER_URL
+    );
+    elements.openTabsCount.textContent = `(${available.length})`;
+    elements.openTabsList.replaceChildren(...available.map(createOpenTabItem));
+    if (!available.length) {
+      const empty = document.createElement('li');
+      empty.className = 'open-tab-empty';
+      empty.textContent = 'No storable tabs in this window.';
+      elements.openTabsList.appendChild(empty);
+    }
+  } catch (error) {
+    if (revision !== state.openTabsRevision) return;
+    console.error('Error loading open tabs:', error);
+    elements.openTabsCount.textContent = '';
+    elements.openTabsList.textContent = 'Could not load open tabs.';
+  }
+}
+
+function createOpenTabItem(tab) {
+  const row = document.createElement('li');
+  row.className = 'open-tab';
+  row.draggable = true;
+  row.title = tab.title || tab.url;
+  const icon = document.createElement('span');
+  icon.className = 'link-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  const favicon = document.createElement('img');
+  favicon.className = 'link-favicon';
+  favicon.alt = '';
+  favicon.src = chrome.runtime.getURL(`_favicon/?pageUrl=${encodeURIComponent(tab.url)}&size=32`);
+  favicon.onerror = () => {
+    icon.replaceChildren();
+    icon.classList.add('link-icon-fallback');
+    icon.textContent = (tab.title?.trim() || tab.url).charAt(0).toLocaleUpperCase();
+  };
+  icon.append(favicon);
+  const title = document.createElement('span');
+  title.className = 'open-tab-title';
+  title.textContent = tab.title || tab.url;
+  row.append(icon, title);
+  row.addEventListener('dragstart', event => {
+    if (!event.dataTransfer) return;
+    const token = crypto.randomUUID();
+    state.draggedOpenTab = { token, tabId: tab.id, windowId: tab.windowId, url: tab.url };
+    event.dataTransfer.effectAllowed = 'copyMove';
+    event.dataTransfer.setData(CONFIG.OPEN_TAB_DRAG_TYPE, token);
+    event.dataTransfer.setData('text/uri-list', tab.url);
+    event.dataTransfer.setData('text/plain', tab.url);
+  });
+  row.addEventListener('dragend', () => {
+    state.draggedOpenTab = null;
+    markDropTarget(null);
+    refreshOpenTabs();
+  });
+  return row;
+}
+
+function isCurrentOpenTab(tab, source) {
+  return tab?.id === source.tabId && tab.windowId === source.windowId &&
+    tab.url === source.url && !tab.pendingUrl && isAllowedTabUrl(tab.url) &&
+    tab.url !== MANAGER_URL;
+}
+
+// Use the same storage lock as other stash mutations. A skipped duplicate or
+// missing destination must never close the original browser tab.
+async function appendTabToStash(stashId, tab, stillCurrent = () => true) {
+  let status = 'missing';
+  await updateStashItems(async items => {
+    const target = items.find(item => String(item.id) === String(stashId));
+    if (!target || !Array.isArray(target.tabs)) return null;
+    if (target.tabs.length >= CONFIG.MAX_TABS_PER_STASH) {
+      status = 'full';
+      return null;
+    }
+    const { skipDuplicates } = await chrome.storage.local.get({ skipDuplicates: false });
+    if (skipDuplicates && items.some(item =>
+      Array.isArray(item.tabs) && item.tabs.some(existing => existing.url === tab.url)
+    )) {
+      status = 'duplicate';
+      return null;
+    }
+    if (!await stillCurrent()) {
+      status = 'changed';
+      return null;
+    }
+    target.tabs.push({ title: tab.title, url: tab.url });
+    status = 'added';
+    return items;
+  });
+  return status;
+}
+
+function showAddFailure(status) {
+  const messages = {
+    missing: 'That stash is no longer available. Nothing was closed.',
+    full: 'That stash already contains the maximum number of tabs. Nothing was closed.',
+    duplicate: 'This URL is already stashed (Skip duplicate tabs is enabled). Nothing was closed.',
+    changed: 'The tab changed or closed while you were dragging it. Nothing was added.'
+  };
+  showNotification(messages[status] || 'Could not add the tab. Nothing was closed.');
+}
+
+async function stashOpenTab(stashId, source) {
+  if (!Number.isInteger(source.tabId) || state.savingOpenTabIds.has(source.tabId)) return;
+  state.savingOpenTabIds.add(source.tabId);
+  let saved = false;
+  try {
+    const window = await chrome.windows.getCurrent();
+    const tab = await chrome.tabs.get(source.tabId).catch(() => null);
+    if (window.id !== source.windowId || !isCurrentOpenTab(tab, source)) {
+      showAddFailure('changed');
+      return;
+    }
+    const status = await appendTabToStash(stashId, {
+      title: tab.title || tab.url,
+      url: tab.url
+    }, async () => isCurrentOpenTab(
+      await chrome.tabs.get(source.tabId).catch(() => null), source
+    ));
+    if (status !== 'added') {
+      showAddFailure(status);
+      return;
+    }
+    saved = true;
+    // Recheck before closing: navigation or a tab move must not close a different page.
+    const current = await chrome.tabs.get(source.tabId).catch(() => null);
+    if (!isCurrentOpenTab(current, source)) {
+      showNotification('Tab saved, but its original changed or closed and was left alone.');
+      return;
+    }
+    const windowTabs = await chrome.tabs.query({ windowId: source.windowId });
+    if (windowTabs.length === 1) await chrome.tabs.create({ windowId: source.windowId });
+    await chrome.tabs.remove(source.tabId);
+    showNotification('Tab added to the stash and closed.');
+  } catch (error) {
+    console.error('Error adding open tab to stash:', error);
+    showNotification(saved
+      ? 'Tab saved, but its original could not be closed.'
+      : 'Could not confirm saving the tab; its original was kept open.');
+  } finally {
+    state.savingOpenTabIds.delete(source.tabId);
+    refreshOpenTabs();
+  }
+}
+
+// External browser/page drags may expose a URL but not the source tab's ID.
+// Save a copy only: never guess which of several identical open tabs to close.
+async function stashDroppedLink(stashId, url) {
+  try {
+    const window = await chrome.windows.getCurrent();
+    const matches = (await chrome.tabs.query({ windowId: window.id }))
+      .filter(tab => tab.url === url && tab.url !== MANAGER_URL);
+    const title = matches.length === 1 ? matches[0].title || url : url;
+    const status = await appendTabToStash(stashId, { title, url });
+    if (status === 'added') showNotification('Link added to the stash. The original tab stays open.');
+    else showAddFailure(status);
+  } catch (error) {
+    console.error('Error adding dropped link to stash:', error);
+    showNotification('Could not confirm saving the link; no tab was closed.');
+  }
+}
+
+function droppedUrl(dataTransfer) {
+  const uriLines = dataTransfer.getData('text/uri-list').split(/\r?\n/)
+    .map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+  const lines = uriLines.length ? uriLines : dataTransfer.getData('text/plain').trim().split(/\r?\n/);
+  if (lines.length !== 1) return null;
+  const url = lines[0].trim();
+  return isAllowedTabUrl(url) && url !== MANAGER_URL ? url : null;
+}
+
+function acceptsTabDrop(dataTransfer) {
+  const types = Array.from(dataTransfer?.types || []);
+  return types.includes(CONFIG.OPEN_TAB_DRAG_TYPE) ||
+    types.includes('text/uri-list') || types.includes('text/plain');
+}
+
+function markDropTarget(card) {
+  const previous = elements.container.querySelector('.stash-card.drop-target');
+  if (previous !== card) previous?.classList.remove('drop-target');
+  card?.classList.add('drop-target');
+}
+
+function setupStashDropHandlers() {
+  elements.container.addEventListener('dragover', event => {
+    const card = event.target.closest('.stash-card');
+    if (!acceptsTabDrop(event.dataTransfer) || !card) {
+      markDropTarget(null);
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = state.draggedOpenTab ? 'move' : 'copy';
+    markDropTarget(card);
+  });
+  elements.container.addEventListener('dragleave', event => {
+    const card = event.target.closest('.stash-card');
+    if (card && !card.contains(event.relatedTarget)) card.classList.remove('drop-target');
+  });
+  elements.container.addEventListener('drop', event => {
+    const card = event.target.closest('.stash-card');
+    if (!card || !acceptsTabDrop(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    markDropTarget(null);
+    const types = Array.from(event.dataTransfer.types);
+    if (types.includes(CONFIG.OPEN_TAB_DRAG_TYPE)) {
+      const source = state.draggedOpenTab;
+      const token = event.dataTransfer.getData(CONFIG.OPEN_TAB_DRAG_TYPE);
+      state.draggedOpenTab = null;
+      if (!source || source.token !== token) {
+        showNotification('Could not identify the dragged tab. Drag it from the open-tabs list again.');
+        return;
+      }
+      stashOpenTab(card.dataset.stashId, source);
+    } else {
+      const url = droppedUrl(event.dataTransfer);
+      if (url) stashDroppedLink(card.dataset.stashId, url);
+      else showNotification('Drop one supported page URL.');
+    }
+  });
+  // Dropping a link outside a stash should not navigate away from the manager.
+  document.addEventListener('dragover', event => {
+    if (acceptsTabDrop(event.dataTransfer)) event.preventDefault();
+  });
+  document.addEventListener('drop', event => {
+    if (!acceptsTabDrop(event.dataTransfer)) return;
+    event.preventDefault();
+    state.draggedOpenTab = null;
+    markDropTarget(null);
+    refreshOpenTabs();
+  });
 }
 
 async function setCollapsed(stashIds, collapsed) {
@@ -435,6 +688,31 @@ function renderViewMode(container, item) {
   const actions = document.createElement('div');
   actions.className = 'card-actions';
 
+  const btnAdd = document.createElement('button');
+  btnAdd.type = 'button';
+  btnAdd.className = 'primary icon-only';
+  btnAdd.innerHTML = iconMarkup('add');
+  btnAdd.title = 'Add active tab to this stash';
+  btnAdd.setAttribute('aria-label', `Add active tab to ${item.title || 'stash'}`);
+  btnAdd.onclick = async () => {
+    if (btnAdd.disabled) return;
+    btnAdd.disabled = true;
+    try {
+      const window = await chrome.windows.getCurrent();
+      const [tab] = await chrome.tabs.query({ windowId: window.id, active: true });
+      if (!tab || !isCurrentOpenTab(tab, { tabId: tab.id, windowId: window.id, url: tab.url })) {
+        showNotification('Select a supported page tab before adding it to the stash.');
+        return;
+      }
+      await stashOpenTab(item.id, { tabId: tab.id, windowId: window.id, url: tab.url });
+    } catch (error) {
+      console.error('Error finding active tab:', error);
+      showNotification('Could not find the active tab. Nothing was closed.');
+    } finally {
+      btnAdd.disabled = false;
+    }
+  };
+
   const btnRestore = document.createElement('button');
   btnRestore.type = 'button';
   btnRestore.className = 'primary icon-only';
@@ -455,7 +733,7 @@ function renderViewMode(container, item) {
   btnDelete.setAttribute('aria-label', `Delete ${item.title || 'stash'}`);
   btnDelete.onclick = () => deleteStash(item.id);
 
-  actions.append(btnRestore, btnDelete);
+  actions.append(btnAdd, btnRestore, btnDelete);
   container.append(collapseBtn, badge, editBtn, meta, actions);
 }
 
@@ -912,6 +1190,15 @@ async function handleDeleteAll() {
 
 function setupEventListeners() {
   // Keep one-time page-level wiring separate from per-card listeners created during rendering.
+  setupStashDropHandlers();
+  let openTabsRefreshTimer;
+  const scheduleOpenTabsRefresh = () => {
+    clearTimeout(openTabsRefreshTimer);
+    openTabsRefreshTimer = setTimeout(refreshOpenTabs, 100);
+  };
+  for (const name of ['onCreated', 'onUpdated', 'onRemoved', 'onMoved', 'onAttached', 'onDetached', 'onActivated']) {
+    chrome.tabs[name].addListener(scheduleOpenTabsRefresh);
+  }
   elements.undoBtn.onclick = handleUndo;
   elements.dismissNotificationBtn.onclick = dismissNotification;
 
