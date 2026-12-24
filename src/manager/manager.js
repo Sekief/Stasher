@@ -40,7 +40,7 @@ const PREFERENCE_DEFAULTS = {
   keepAfterRestore: false,
   restoreInNewWindow: false,
   skipDuplicates: false,
-  ignoreLeadingGroupIcon: false,
+  matchGroupNameSuffix: false,
   editOnDoubleClick: false
 };
 
