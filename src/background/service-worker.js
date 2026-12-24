@@ -82,16 +82,21 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 /**
- * Remove one leading emoji grapheme (and its following spaces), not an arbitrary
- * number of characters: plain names must keep matching exactly.
+ * Match the ending of two group names, regardless of which has an icon/prefix.
+ * Keep all but up to 5 graphemes from the shorter name: 20 need the last 15,
+ * 10 need the last 8, and 25 need the last 20. Short names must match exactly.
  */
-const withoutLeadingGroupIcon = title => {
-  const text = title.trimStart();
-  const first = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-    .segment(text)[Symbol.iterator]().next().value?.segment;
-  if (!first || !/^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[0-9#*]\uFE0F?\u20E3)/u.test(first)) return title;
-  const name = text.slice(first.length).trimStart();
-  return name || title; // Never treat two icon-only titles as the same empty name.
+const groupNameSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const groupNamesMatch = (storedTitle, incomingTitle, matchByEnding) => {
+  if (storedTitle === incomingTitle) return true;
+  if (!matchByEnding) return false;
+
+  const stored = Array.from(groupNameSegmenter.segment(storedTitle), part => part.segment);
+  const incoming = Array.from(groupNameSegmenter.segment(incomingTitle), part => part.segment);
+  const shorterLength = Math.min(stored.length, incoming.length);
+  const required = shorterLength - Math.min(5, Math.floor(shorterLength / 4));
+  if (required < 8) return false; // Avoid merging unrelated short names.
+  return stored.slice(-required).join('') === incoming.slice(-required).join('');
 };
 
 /**
@@ -103,20 +108,18 @@ const withoutLeadingGroupIcon = title => {
 // The shared lock serializes stashes that arrive from separate browser events.
 const saveToStorage = (dataItem, mergeByTitle = false) => navigator.locks.request('stasher-storage', async () => {
   const result = await chrome.storage.local.get({
-    [CONFIG.STORAGE_KEY]: [], skipDuplicates: false, ignoreLeadingGroupIcon: false
+    [CONFIG.STORAGE_KEY]: [], skipDuplicates: false, matchGroupNameSuffix: false
   });
   const items = result[CONFIG.STORAGE_KEY];
   if (!Array.isArray(items)) throw new Error('Invalid stash storage');
 
-  // Exact and case-sensitive by default; optionally disregard one leading icon
-  // on either title. Keep the first matching stash and its original metadata.
-  // Never merge unnamed groups using the displayed "Untitled Group" fallback.
-  const ignoreIcon = result.ignoreLeadingGroupIcon === true;
-  const incomingTitle = mergeByTitle && ignoreIcon
-    ? withoutLeadingGroupIcon(dataItem.title) : dataItem.title;
+  // A new setting starts disabled: the old icon-only switch must not silently
+  // opt users into this broader rule. Never match an unnamed group by its
+  // displayed "Untitled Group" fallback.
+  const matchByEnding = result.matchGroupNameSuffix === true;
   const matchingStash = mergeByTitle
     ? items.find(item => item?.type === 'group' && typeof item.title === 'string' && Array.isArray(item.tabs) &&
-        (ignoreIcon ? withoutLeadingGroupIcon(item.title) : item.title) === incomingTitle)
+        groupNamesMatch(item.title, dataItem.title, matchByEnding))
     : null;
   let tabs = dataItem.tabs;
   if (matchingStash || result.skipDuplicates === true) {
